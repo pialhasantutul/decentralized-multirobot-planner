@@ -4,6 +4,7 @@ M10 step 5b: live matplotlib view + keyboard driving.
 Run:
     python viewer.py            drive robot 0 with the keyboard
     python viewer.py --script   watch the scripted square drive
+    python viewer.py --astar    click anywhere: A* plans a path, pure pursuit drives it
 
 Stop: press Q or close the window. (Ctrl+C in the terminal also works now
 and exits cleanly.)
@@ -22,6 +23,8 @@ import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 from matplotlib.patches import Circle, Rectangle
 
+from planners.astar import make_planning_grid, plan_path
+from planners.pure_pursuit import PurePursuit
 from robot import DiffDriveRobot
 from simulator import REPO_ROOT, Simulation, square_script
 from world import default_arena
@@ -41,13 +44,13 @@ RAY_COLORS = ["tab:red", "tab:orange", "tab:orange"]  # front, left, right
 
 class Viewer:
     def __init__(self, sim, controllers=None, steps_per_frame=2, log_name="keyboard_run",
-                 max_time=None):
+                 max_time=None, log_dir="m10"):
         self.sim = sim
         self.max_time = max_time                     # stop simulating after this (s)
         self.stop_requested = False                  # set by Ctrl+C
         self.steps_per_frame = steps_per_frame       # 2 x 0.02 s = one 40 ms frame
         self.held = set()                            # keys being held down
-        self.log_path = REPO_ROOT / "experiments" / "m10" / f"{log_name}.csv"
+        self.log_path = REPO_ROOT / "experiments" / log_dir / f"{log_name}.csv"
         self.saved = False
         # robot 0 follows the keyboard unless a controller is given
         self.controllers = controllers or {0: self.keyboard_controller}
@@ -74,12 +77,19 @@ class Viewer:
             self.ray_lines.append([ax.plot([], [], color=c, lw=1)[0] for c in RAY_COLORS])
             self.trails.append(ax.plot([], [], color="tab:blue", lw=0.8, alpha=0.4)[0])
         self.trail_xy = [([], []) for _ in sim.robots]
+        self.path_line = ax.plot([], [], "--", color="tab:green", lw=1.5)[0]
+        self.goal_marker = ax.plot([], [], marker="*", ms=14, color="tab:green", ls="")[0]
+        self.goal_circle = ax.add_patch(Circle((0, 0), 0.20, fill=False, ls=":",
+                                               color="tab:green", visible=False))
+        self.follower = None
+        self.planning_grid = None
         self.info = ax.text(0.02, 1.01, "", transform=ax.transAxes, family="monospace",
                             fontsize=9, va="bottom")
 
         self.fig.canvas.mpl_connect("key_press_event", self.on_press)
         self.fig.canvas.mpl_connect("key_release_event", self.on_release)
         self.fig.canvas.mpl_connect("close_event", lambda e: self.save())
+        self.fig.canvas.mpl_connect("button_press_event", self.on_click)
         self.draw()
 
     # ---------- keyboard ----------
@@ -94,6 +104,29 @@ class Viewer:
     def on_release(self, event):
         if event.key:
             self.held.discard(event.key.lower())
+
+    # ---------- A* goal (mouse click) ----------
+    def set_goal(self, x, y):
+        """Plan an A* path from robot 0 to (x, y) and let pure pursuit follow it."""
+        if self.planning_grid is None:
+            self.planning_grid = make_planning_grid(self.sim.world)
+        r = self.sim.robots[0]
+        path = plan_path(self.planning_grid, (r.x, r.y), (x, y), world=self.sim.world)
+        if path is None:
+            print(f"No path to ({x:.2f}, {y:.2f}) - too close to a wall or box?")
+            return False
+        self.follower = PurePursuit(path)
+        self.controllers = {0: self.follower}
+        self.path_line.set_data([p[0] for p in path], [p[1] for p in path])
+        self.goal_marker.set_data([x], [y])
+        self.goal_circle.center = (x, y)
+        self.goal_circle.set_visible(True)
+        print(f"New goal ({x:.2f}, {y:.2f}): path {len(path)} waypoints")
+        return True
+
+    def on_click(self, event):
+        if event.inaxes is self.ax and event.button == 1:
+            self.set_goal(event.xdata, event.ydata)
 
     def keyboard_controller(self, obs):
         cfg = self.sim.robots[0].cfg
@@ -137,6 +170,10 @@ class Viewer:
         status = "  CRASHED!" if self.sim.collided[r.id] else ""
         if self.finished():
             status += "  DONE - press Q or close the window"
+        if self.follower is not None:
+            gx, gy = self.follower.goal
+            dist = math.hypot(r.x - gx, r.y - gy)
+            status += f"  goal {dist * 100:.0f} cm" + ("  REACHED" if self.follower.done else "")
         self.info.set_text(
             f"t={self.sim.t:5.1f}s  x={r.x:.2f} y={r.y:.2f} th={math.degrees(r.theta):4.0f}deg  "
             f"v={r.v:.2f} w={r.omega:.2f}\n"
@@ -161,12 +198,19 @@ class Viewer:
 def main(argv=None):
     parser = argparse.ArgumentParser(description="M10 live simulator view")
     parser.add_argument("--script", action="store_true", help="scripted square drive")
+    parser.add_argument("--astar", action="store_true", help="click to set an A* goal")
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args(argv)
 
     sim = Simulation(default_arena(), seed=args.seed)
     sim.add_robot(DiffDriveRobot(0.3, 1.5, 0.0))
-    if args.script:
+    if args.astar:
+        sim.world.moving.clear()            # M11: static map only
+        print("Click anywhere in the arena to send the robot there. Q = quit.")
+        view = Viewer(sim, controllers={}, log_name="astar_click_run", log_dir="m11")
+        view.set_goal(2.7, 2.7)             # a first goal so it starts moving
+        view.run()
+    elif args.script:
         # one full square (4 sides x 4 s), then the robot stops
         Viewer(sim, controllers={0: square_script}, log_name="scripted_square_live",
                max_time=16.0).run()
