@@ -3,4 +3,5 @@
 | Module | Status | Date | Test report |
 |--------|--------|------|-------------|
 | M00 Dev env + repo | ✅ Done | 2026-12-06 | Git 2.56.1, PlatformIO Core 6.2.0, Python 3.15.2 |
-| M01 ESP32-S3 hello world | ⏳ Next | | |
+| M01 ESP32-S3 board test | ✅ Done | 2026-12-06 | [M01](docs/test-reports/M01_board_test.md): 16 MB flash, 8 MB PSRAM, WiFi OK |
+| M03 Power system (LM2596 → 5.0 V) | ⏳ Next | | |
