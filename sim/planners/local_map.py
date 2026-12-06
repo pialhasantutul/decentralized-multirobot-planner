@@ -27,14 +27,17 @@ class ObstacleMemory:
         self.clear_halfwidth = math.radians(clear_halfwidth_deg)
         self.pts = []                            # list of (x, y, time)
 
-    def update(self, obs):
-        """Add this cycle's readings. obs needs t, x, y, theta, distances."""
-        for angle, d in zip(self.angles, obs.distances):
+    def update(self, obs, skip=None):
+        """Add this cycle's readings. obs needs t, x, y, theta, distances.
+        skip[i] = True: reading i hit a MOVING obstacle (M13) - still use the ray
+        to clear space, but do not remember the point as a fixed obstacle."""
+        skip = skip or [False] * len(obs.distances)
+        for angle, d, sk in zip(self.angles, obs.distances, skip):
             a = obs.theta + angle
             sx = obs.x + self.mount_offset * math.cos(a)
             sy = obs.y + self.mount_offset * math.sin(a)
             self._clear_along_ray(sx, sy, a, d)
-            if d < self.max_range - 1e-6:
+            if d < self.max_range - 1e-6 and not sk:
                 self.pts.append((sx + d * math.cos(a), sy + d * math.sin(a), obs.t))
         # forget old points, and keep the list small
         self.pts = [p for p in self.pts if obs.t - p[2] <= self.max_age]

@@ -138,5 +138,31 @@ class TestDWATrials(unittest.TestCase):
         plt.close(view.fig)
 
 
+class TestMovingObstacleArenas(unittest.TestCase):
+    def test_add_moving_obstacles(self):
+        import random
+        from run_trials import add_moving_obstacles, random_box_arena
+        rng = random.Random(0)
+        for k in (1, 2, 3):
+            w, s, h, g = random_box_arena(rng)
+            add_moving_obstacles(w, rng, k, s, g)
+            self.assertEqual(len(w.moving), k)
+            for m in w.moving:
+                speed = math.hypot(m.vx, m.vy)
+                self.assertTrue(0.1 <= speed <= 0.2)
+                self.assertGreaterEqual(math.dist((m.x, m.y), s), 0.6)
+                self.assertGreaterEqual(math.dist((m.x, m.y), g), 0.6)
+                self.assertFalse(w.hits_static(m.x, m.y, m.radius))
+
+    def test_batch_counts_moving_hits(self):
+        from run_trials import run_dwa_batch
+        res = run_dwa_batch(5, seed=0, n_moving=1)
+        self.assertTrue(all(r["moving"] == 1 for r in res))
+        self.assertIn("hit a moving obstacle", summary(res))
+        for r in res:
+            if r["hit_moving"]:
+                self.assertTrue(r["collided"])
+
+
 if __name__ == "__main__":
     unittest.main()

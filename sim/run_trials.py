@@ -8,6 +8,9 @@ a summary. Later modules (DWA, ORCA, MLP) will reuse this.
 
 Run:   python run_trials.py                  (M11: 100 trials, known map, A* + pure pursuit)
        python run_trials.py --planner dwa    (M12: 100 random arenas with UNKNOWN boxes, DWA)
+       python run_trials.py --planner dwa --moving 1     (M13: + 1 moving obstacle)
+       python run_trials.py --planner dwa --moving 2-3   (M13 extra: 2 or 3 moving obstacles)
+       python run_trials.py --planner dwa_moving --moving 1   (M13: DWA + moving-obstacle prediction)
        python run_trials.py --n 20 --seed 5
 """
 import argparse
@@ -18,10 +21,11 @@ from pathlib import Path
 
 from planners.astar import make_planning_grid, path_length, plan_path, world_to_cell
 from planners.dwa import DWA
+from planners.dwa_moving import DWAMoving
 from planners.pure_pursuit import PurePursuit
 from robot import DiffDriveRobot
 from simulator import REPO_ROOT, Simulation
-from world import Box, World, default_arena
+from world import Box, MovingObstacle, World, default_arena
 
 GOAL_RADIUS = 0.20       # FR5: goal reached = within 0.20 m
 TIME_LIMIT = 60.0        # s
@@ -105,12 +109,32 @@ def random_box_arena(rng, min_boxes=3, max_boxes=5):
             return w, start, heading, goal
 
 
-def run_dwa_trial(world, start, heading, goal, seed=0):
-    """One trip with DWA. The robot only knows start and goal (straight line),
-    NOT the boxes: it must find them with its 3 ToF sensors."""
+def add_moving_obstacles(world, rng, k, start, goal):
+    """M13: k moving obstacles (radius 0.1 m, 0.1-0.2 m/s, random direction).
+    They start >= 0.6 m from the robot's start and goal, not inside a box, and
+    bounce off walls and boxes. Half of them are aimed across the start-goal line."""
+    mid = ((start[0] + goal[0]) / 2, (start[1] + goal[1]) / 2)
+    while len(world.moving) < k:
+        x, y = rng.uniform(0.3, 2.7), rng.uniform(0.3, 2.7)
+        if world.hits_static(x, y, 0.15) or min(math.dist((x, y), start),
+                                                math.dist((x, y), goal)) < 0.6:
+            continue
+        speed = rng.uniform(0.1, 0.2)
+        if len(world.moving) % 2 == 0:        # aim roughly at the middle of the route
+            a = math.atan2(mid[1] - y, mid[0] - x) + rng.uniform(-0.5, 0.5)
+        else:
+            a = rng.uniform(-math.pi, math.pi)
+        world.add_moving(MovingObstacle(x, y, speed * math.cos(a), speed * math.sin(a), 0.1))
+    return world
+
+
+def run_dwa_trial(world, start, heading, goal, seed=0, planner=None):
+    """One trip with DWA (or another planner class with the same interface).
+    The robot only knows start and goal (straight line), NOT the boxes or the
+    moving obstacles: it must find them with its 3 ToF sensors."""
     sim = Simulation(world, seed=seed)
     robot = sim.add_robot(DiffDriveRobot(*start, heading))
-    dwa = DWA([start, goal])
+    dwa = (planner or DWA)([start, goal])
     while not dwa.done and not sim.collided[0] and sim.t < TIME_LIMIT:
         sim.step({0: dwa})
     sim.run({0: dwa}, 0.5)
@@ -119,20 +143,28 @@ def run_dwa_trial(world, start, heading, goal, seed=0):
                     for a, b in zip(sim.log, sim.log[1:]))
     min_gap = min(min((b.distance_to(r["x"], r["y"]) for b in world.boxes), default=9.9)
                   for r in sim.log) - robot.cfg.radius
+    hit_moving = sim.collided[0] and any(m.overlaps_circle(robot.x, robot.y, robot.cfg.radius + 1e-3)
+                                         for m in world.moving)
     return {"start_x": round(start[0], 3), "start_y": round(start[1], 3),
             "goal_x": round(goal[0], 3), "goal_y": round(goal[1], 3),
             "boxes": len(world.boxes), "path_found": True,
             "path_length": round(travelled, 3), "success": (not sim.collided[0]) and err <= GOAL_RADIUS
             and dwa.done, "collided": sim.collided[0], "time": round(sim.t, 2),
-            "final_error": round(err, 4), "detours": dwa.detours, "min_gap": round(min_gap, 4)}
+            "final_error": round(err, 4), "detours": dwa.detours, "min_gap": round(min_gap, 4),
+            "moving": len(world.moving), "hit_moving": hit_moving}
 
 
-def run_dwa_batch(n=100, seed=0, out=None):
+def run_dwa_batch(n=100, seed=0, out=None, n_moving=0, planner=None):
+    """n_moving = how many moving obstacles (0 for M12). n_moving can also be a
+    (low, high) range, e.g. (2, 3)."""
     rng = random.Random(seed)
     results = []
     for i in range(n):
         world, s, h, g = random_box_arena(rng)
-        r = run_dwa_trial(world, s, h, g, seed=seed * 1000 + i)
+        k = rng.randint(*n_moving) if isinstance(n_moving, tuple) else n_moving
+        if k:
+            add_moving_obstacles(world, rng, k, s, g)
+        r = run_dwa_trial(world, s, h, g, seed=seed * 1000 + i, planner=planner)
         r["trial"] = i
         results.append(r)
     _save(results, out)
@@ -165,9 +197,11 @@ def run_batch(n=100, seed=0, out=None):
 def summary(results):
     ok = [r for r in results if r["success"]]
     timeouts = sum(not r["success"] and not r["collided"] and r["path_found"] for r in results)
+    hit_moving = sum(r.get("hit_moving", False) for r in results)
     lines = [f"Trials: {len(results)}   success: {len(ok)} ({100 * len(ok) / len(results):.0f} %)",
              f"Collisions: {sum(r['collided'] for r in results)}   "
-             f"no path: {sum(not r['path_found'] for r in results)}   timeouts: {timeouts}"]
+             f"no path: {sum(not r['path_found'] for r in results)}   timeouts: {timeouts}"
+             + (f"   (hit a moving obstacle: {hit_moving})" if "hit_moving" in results[0] else "")]
     if ok:
         errs = [r["final_error"] * 100 for r in ok]
         times = [r["time"] for r in ok]
@@ -185,11 +219,19 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--planner", choices=["astar_pp", "dwa"], default="astar_pp")
+    ap.add_argument("--planner", choices=["astar_pp", "dwa", "dwa_moving"], default="astar_pp")
+    ap.add_argument("--moving", default="0", help="moving obstacles: 0, 1, or a range like 2-3")
     args = ap.parse_args()
-    if args.planner == "dwa":
-        out = REPO_ROOT / "experiments" / "m12" / f"dwa_random_boxes_seed{args.seed}.csv"
-        res = run_dwa_batch(args.n, args.seed, out)
+    if args.planner in ("dwa", "dwa_moving"):
+        planner = DWAMoving if args.planner == "dwa_moving" else DWA
+        lo, _, hi = args.moving.partition("-")
+        moving = (int(lo), int(hi)) if hi else int(lo)
+        if moving == 0 and planner is DWA:
+            out = REPO_ROOT / "experiments" / "m12" / f"dwa_random_boxes_seed{args.seed}.csv"
+        else:
+            out = (REPO_ROOT / "experiments" / "m13" /
+                   f"{args.planner}_moving{args.moving}_seed{args.seed}.csv")
+        res = run_dwa_batch(args.n, args.seed, out, n_moving=moving, planner=planner)
     else:
         out = REPO_ROOT / "experiments" / "m11" / f"astar_pp_trials_seed{args.seed}.csv"
         res = run_batch(args.n, args.seed, out)

@@ -120,8 +120,20 @@ class DWA:
                       y - (V / Wsafe)[:, None] * (np.cos(th) - np.cos(theta)))
         return xs, ys, th
 
-    def __call__(self, obs):
+    # ---------- hooks that M13 (planners/dwa_moving.py) overrides ----------
+    def _perceive(self, obs):
         self.memory.update(obs)
+
+    def _dynamic_clearance(self, obs, xs, ys):
+        """Clearance of each arc to MOVING obstacles (none in plain DWA)."""
+        return np.full(xs.shape[0], np.inf)
+
+    def _dynamic_score(self, dyn):
+        """Extra score for keeping away from MOVING obstacles (0 in plain DWA)."""
+        return 0.0
+
+    def __call__(self, obs):
+        self._perceive(obs)
         if self.done or math.dist((obs.x, obs.y), self.goal) < self.goal_tolerance:
             self.done = True
             return (0.0, 0.0)
@@ -143,9 +155,18 @@ class DWA:
         # admissible: no contact, and able to stop before the obstacle
         stop_dist = V ** 2 / (2 * self.accel)
         ok = (clearance > self.safe_dist) & (stop_dist < clearance - self.safe_dist + 1e-9)
+        dyn = self._dynamic_clearance(obs, xs, ys)
+        ok &= dyn > self.safe_dist
         if not ok.any():
+            if np.isfinite(dyn).any():
+                # a moving obstacle is coming: take the arc that keeps us furthest away
+                k = int(np.argmax(np.minimum(clearance - self.safe_dist, dyn)))
+                self.last_best = (xs[k], ys[k])
+                return (float(V[k]), float(W[k]))
             self.last_best = None
             return (0.0, self._escape_turn(obs))
+        static_clearance = clearance
+        clearance = np.minimum(clearance, dyn)
 
         # scores (each scaled to about 0..1)
         goal_dir = np.arctan2(cy - ys[:, -1], cx - xs[:, -1])
@@ -159,6 +180,7 @@ class DWA:
         speed = V / self.v_max
         wh, wp, wc, ws = self.w
         score = wh * heading + wp * progress + wc * clear + ws * speed
+        score += self._dynamic_score(dyn)
         score[~ok] = -np.inf
 
         # near the goal: slow down so we don't overshoot
