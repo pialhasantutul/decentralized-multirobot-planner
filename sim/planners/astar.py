@@ -157,6 +157,8 @@ def plan_path(grid, start_xy, goal_xy, resolution=0.1, world=None):
     cells = astar(grid, start, goal)
     if cells is None:
         return None
+    if len(cells) == 1:               # start and goal in the same cell: go straight there
+        return [tuple(start_xy), tuple(goal_xy)]
     pts = [cell_to_world(c, resolution) for c in simplify(cells)]
     pts[0] = tuple(start_xy)          # begin exactly at the robot
     pts[-1] = tuple(goal_xy)          # end exactly at the goal

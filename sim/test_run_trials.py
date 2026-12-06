@@ -76,5 +76,67 @@ class TestViewerGoal(unittest.TestCase):
         plt.close(view.fig)
 
 
+class TestDWATrials(unittest.TestCase):
+    def test_random_box_arenas(self):
+        import random
+        from planners.astar import plan_path
+        from run_trials import random_box_arena
+        a = [random_box_arena(random.Random(4)) for _ in range(2)]
+        self.assertEqual([b.xmin for b in a[0][0].boxes], [b.xmin for b in a[1][0].boxes])
+        rng = random.Random(0)
+        for _ in range(20):
+            w, s, h, g = random_box_arena(rng)
+            self.assertTrue(3 <= len(w.boxes) <= 5)
+            for b in w.boxes:
+                self.assertGreaterEqual(b.distance_to(*s), 0.35)   # start and goal are clear
+                self.assertGreaterEqual(b.distance_to(*g), 0.35)
+                self.assertTrue(0.19 <= b.xmax - b.xmin <= 0.41)
+            self.assertIsNotNone(plan_path(make_planning_grid(w), s, g, world=w))  # solvable
+
+    def test_small_dwa_batch(self):
+        from run_trials import run_dwa_batch
+        res = run_dwa_batch(10, seed=0)
+        self.assertGreaterEqual(sum(r["success"] for r in res), 8)
+        for r in res:
+            if r["success"]:
+                self.assertLess(r["final_error"], 0.20)
+
+    def test_viewer_shows_dwa_memory(self):
+        import random
+        import matplotlib.pyplot as plt
+        from planners.dwa import DWA
+        from run_trials import random_box_arena
+        from viewer import Viewer
+        w, s, h, g = random_box_arena(random.Random(3))
+        sim = Simulation(w, seed=3)
+        sim.add_robot(DiffDriveRobot(*s, h))
+        view = Viewer(sim, controllers={0: DWA([s, g])}, log_dir="m12")
+        view.saved = True
+        for _ in range(100):
+            view.update()
+        self.assertGreater(len(view.memory_dots.get_xdata()), 0)   # red dots drawn
+        self.assertIn("detours", view.info.get_text())
+        # a click in DWA mode gives DWA a new goal (no A*, no map knowledge)
+        r = sim.robots[0]
+        self.assertTrue(view.set_goal(r.x + 0.03, r.y + 0.08))   # even a very close goal
+        self.assertIsInstance(view.controllers[0], DWA)
+        self.assertIsNone(view.follower)
+        for _ in range(50):
+            view.update()
+        plt.close(view.fig)
+
+    def test_astar_click_very_close_goal_does_not_crash(self):
+        import matplotlib.pyplot as plt
+        from viewer import Viewer
+        sim = Simulation(static_arena(), seed=0)
+        r = sim.add_robot(DiffDriveRobot(0.3, 0.3, 0.0))
+        view = Viewer(sim, controllers={}, log_dir="m11")
+        view.saved = True
+        self.assertTrue(view.set_goal(0.33, 0.35))             # same 10 cm cell as the robot
+        for _ in range(50):
+            view.update()
+        plt.close(view.fig)
+
+
 if __name__ == "__main__":
     unittest.main()

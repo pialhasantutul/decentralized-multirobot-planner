@@ -107,6 +107,10 @@ class TestPlanPath(unittest.TestCase):
                 self.assertIsNotNone(path, f"{s} -> {g}")
                 self.assert_path_safe(path)
 
+    def test_start_and_goal_in_same_cell(self):
+        path = plan_path(self.grid, (0.31, 0.31), (0.36, 0.38), world=self.world)
+        self.assertEqual(path, [(0.31, 0.31), (0.36, 0.38)])   # 2 points, never 1
+
     def test_goal_inside_box(self):
         self.assertIsNone(plan_path(self.grid, (0.3, 0.3), (1.0, 1.0)))
 

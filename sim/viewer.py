@@ -5,6 +5,7 @@ Run:
     python viewer.py            drive robot 0 with the keyboard
     python viewer.py --script   watch the scripted square drive
     python viewer.py --astar    click anywhere: A* plans a path, pure pursuit drives it
+    python viewer.py --dwa      random arena with UNKNOWN boxes, DWA drives (--seed N)
 
 Stop: press Q or close the window. (Ctrl+C in the terminal also works now
 and exits cleanly.)
@@ -23,7 +24,10 @@ import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 from matplotlib.patches import Circle, Rectangle
 
+import random
+
 from planners.astar import make_planning_grid, plan_path
+from planners.dwa import DWA
 from planners.pure_pursuit import PurePursuit
 from robot import DiffDriveRobot
 from simulator import REPO_ROOT, Simulation, square_script
@@ -83,6 +87,8 @@ class Viewer:
                                                color="tab:green", visible=False))
         self.follower = None
         self.planning_grid = None
+        self.memory_dots = ax.plot([], [], ".", color="red", ms=3)[0]      # DWA memory
+        self.best_arc = ax.plot([], [], "-", color="gold", lw=2)[0]        # DWA's chosen arc
         self.info = ax.text(0.02, 1.01, "", transform=ax.transAxes, family="monospace",
                             fontsize=9, va="bottom")
 
@@ -107,10 +113,20 @@ class Viewer:
 
     # ---------- A* goal (mouse click) ----------
     def set_goal(self, x, y):
-        """Plan an A* path from robot 0 to (x, y) and let pure pursuit follow it."""
+        """Plan an A* path from robot 0 to (x, y) and let pure pursuit follow it.
+        In DWA mode: give DWA a new goal instead (it still does not know the boxes)."""
+        r = self.sim.robots[0]
+        if isinstance(self.controllers.get(0), DWA):
+            if math.hypot(r.x - x, r.y - y) < 0.05:
+                return False
+            self.controllers = {0: DWA([(r.x, r.y), (x, y)])}
+            self.goal_marker.set_data([x], [y])
+            self.goal_circle.center = (x, y)
+            self.goal_circle.set_visible(True)
+            print(f"New DWA goal ({x:.2f}, {y:.2f})")
+            return True
         if self.planning_grid is None:
             self.planning_grid = make_planning_grid(self.sim.world)
-        r = self.sim.robots[0]
         path = plan_path(self.planning_grid, (r.x, r.y), (x, y), world=self.sim.world)
         if path is None:
             print(f"No path to ({x:.2f}, {y:.2f}) - too close to a wall or box?")
@@ -165,12 +181,24 @@ class Viewer:
             xs.append(r.x)
             ys.append(r.y)
             self.trails[i].set_data(xs, ys)
+        ctrl = self.controllers.get(0)
+        if isinstance(ctrl, DWA):
+            pts = ctrl.memory.points()
+            self.memory_dots.set_data([p[0] for p in pts], [p[1] for p in pts])
+            if ctrl.last_best is not None:
+                self.best_arc.set_data(*ctrl.last_best)
+            self.path_line.set_data([p[0] for p in ctrl.path_follower.path],
+                                    [p[1] for p in ctrl.path_follower.path])
         r = self.sim.robots[0]
         d = self.sim.distances[r.id]
         status = "  CRASHED!" if self.sim.collided[r.id] else ""
         if self.finished():
             status += "  DONE - press Q or close the window"
-        if self.follower is not None:
+        if isinstance(ctrl, DWA):
+            gx, gy = ctrl.goal
+            status += (f"  goal {math.hypot(r.x - gx, r.y - gy) * 100:.0f} cm  detours {ctrl.detours}"
+                       + ("  REACHED" if ctrl.done else ""))
+        elif self.follower is not None:
             gx, gy = self.follower.goal
             dist = math.hypot(r.x - gx, r.y - gy)
             status += f"  goal {dist * 100:.0f} cm" + ("  REACHED" if self.follower.done else "")
@@ -199,9 +227,25 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="M10 live simulator view")
     parser.add_argument("--script", action="store_true", help="scripted square drive")
     parser.add_argument("--astar", action="store_true", help="click to set an A* goal")
+    parser.add_argument("--dwa", action="store_true", help="DWA in a random arena with unknown boxes")
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args(argv)
 
+    if args.dwa:
+        from run_trials import random_box_arena
+        world, start, heading, goal = random_box_arena(random.Random(args.seed))
+        sim = Simulation(world, seed=args.seed)
+        sim.add_robot(DiffDriveRobot(*start, heading))
+        dwa = DWA([start, goal])     # straight line: the robot does NOT know the boxes
+        print(f"Random arena {args.seed}: {len(world.boxes)} unknown boxes. Red dots = what the "
+              "robot remembers, gold = chosen arc, green = (detour) path.\n"
+              "Click to give a new goal. Q = quit.")
+        view = Viewer(sim, controllers={0: dwa}, log_name=f"dwa_seed{args.seed}", log_dir="m12")
+        view.goal_marker.set_data([goal[0]], [goal[1]])
+        view.goal_circle.center = goal
+        view.goal_circle.set_visible(True)
+        view.run()
+        return
     sim = Simulation(default_arena(), seed=args.seed)
     sim.add_robot(DiffDriveRobot(0.3, 1.5, 0.0))
     if args.astar:

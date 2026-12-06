@@ -56,7 +56,8 @@ Rule: প্রতিটা module test pass না করলে পরেরট
 | M09 Safety + Logger | FR7, FR9 |
 | M10 2D simulator | ✅ 2026-12-06: 62 test pass ([report](test-reports/M10_simulator_test.md)) |
 | M11 A* + pure pursuit | ✅ 2026-12-06: 100/100 trip, goal-এর গড় 4.5 cm-এর মধ্যে ([report](test-reports/M11_astar_pure_pursuit_test.md)) |
-| M12–M13, M16–M17, M19–M20 | Simulation chat (SIMULATION_BRIEF.md) |
+| M12 DWA | ✅ 2026-12-06: অজানা box-এর ১০০ arena-য় ৮৮% সফল ([report](test-reports/M12_dwa_test.md)); পাশের অন্ধ কোণে ১–৩% ঘষা, FR7 safety stop দিয়ে কমবে |
+| M13, M16–M17, M19–M20 | Simulation chat (SIMULATION_BRIEF.md) |
 | M13 extra | Proposal অনুযায়ী sim-এ ২–৩টা চলন্ত বাধা দিয়েও ১০০ trial, ফল আলাদা লাইনে |
 | M17b 3D demo (optional) | M17-এর পরে: PyBullet বা Webots-এ আসল robot আর arena-র মতো 3D দৃশ্য, একই planner চলবে। সব experiment 2D sim-এই থাকবে |
 | M18 Mixed-reality | Optional |
