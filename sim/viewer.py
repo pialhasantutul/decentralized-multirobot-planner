@@ -1,0 +1,179 @@
+"""
+M10 step 5b: live matplotlib view + keyboard driving.
+
+Run:
+    python viewer.py            drive robot 0 with the keyboard
+    python viewer.py --script   watch the scripted square drive
+
+Stop: press Q or close the window. (Ctrl+C in the terminal also works now
+and exits cleanly.)
+
+Keys (click the window first):
+    Up / W     forward          Down / S   backward
+    Left / A   turn left        Right / D  turn right
+    Space      stop             Q          quit (the CSV log is saved)
+"""
+import argparse
+import math
+import signal
+import sys
+
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
+from matplotlib.patches import Circle, Rectangle
+
+from robot import DiffDriveRobot
+from simulator import REPO_ROOT, Simulation, square_script
+from world import default_arena
+
+# matplotlib uses some keys itself (e.g. 's' = save, Left arrow = back).
+# Turn those shortcuts off so the keys only drive the robot.
+for _name in list(plt.rcParams):
+    if _name.startswith("keymap."):
+        plt.rcParams[_name] = []
+
+KEY_FORWARD = {"up", "w"}
+KEY_BACK = {"down", "s"}
+KEY_LEFT = {"left", "a"}
+KEY_RIGHT = {"right", "d"}
+RAY_COLORS = ["tab:red", "tab:orange", "tab:orange"]  # front, left, right
+
+
+class Viewer:
+    def __init__(self, sim, controllers=None, steps_per_frame=2, log_name="keyboard_run",
+                 max_time=None):
+        self.sim = sim
+        self.max_time = max_time                     # stop simulating after this (s)
+        self.stop_requested = False                  # set by Ctrl+C
+        self.steps_per_frame = steps_per_frame       # 2 x 0.02 s = one 40 ms frame
+        self.held = set()                            # keys being held down
+        self.log_path = REPO_ROOT / "experiments" / "m10" / f"{log_name}.csv"
+        self.saved = False
+        # robot 0 follows the keyboard unless a controller is given
+        self.controllers = controllers or {0: self.keyboard_controller}
+
+        self.fig, self.ax = plt.subplots(figsize=(7, 7))
+        ax = self.ax
+        w = sim.world
+        ax.set_xlim(-0.05, w.width + 0.05)
+        ax.set_ylim(-0.05, w.height + 0.05)
+        ax.set_aspect("equal")
+        ax.set_xlabel("x (m)")
+        ax.set_ylabel("y (m)")
+        ax.add_patch(Rectangle((0, 0), w.width, w.height, fill=False, lw=3))   # walls
+        for b in w.boxes:
+            ax.add_patch(Rectangle((b.xmin, b.ymin), b.xmax - b.xmin, b.ymax - b.ymin,
+                                   color="saddlebrown", alpha=0.7))
+        self.moving_patches = [ax.add_patch(Circle((m.x, m.y), m.radius, color="purple",
+                                                   alpha=0.6)) for m in w.moving]
+        self.robot_patches, self.heading_lines, self.ray_lines, self.trails = [], [], [], []
+        for r in sim.robots:
+            self.robot_patches.append(ax.add_patch(Circle((r.x, r.y), r.cfg.radius,
+                                                          color="tab:blue", alpha=0.8)))
+            self.heading_lines.append(ax.plot([], [], color="white", lw=2)[0])
+            self.ray_lines.append([ax.plot([], [], color=c, lw=1)[0] for c in RAY_COLORS])
+            self.trails.append(ax.plot([], [], color="tab:blue", lw=0.8, alpha=0.4)[0])
+        self.trail_xy = [([], []) for _ in sim.robots]
+        self.info = ax.text(0.02, 1.01, "", transform=ax.transAxes, family="monospace",
+                            fontsize=9, va="bottom")
+
+        self.fig.canvas.mpl_connect("key_press_event", self.on_press)
+        self.fig.canvas.mpl_connect("key_release_event", self.on_release)
+        self.fig.canvas.mpl_connect("close_event", lambda e: self.save())
+        self.draw()
+
+    # ---------- keyboard ----------
+    def on_press(self, event):
+        if event.key == "q":
+            plt.close(self.fig)
+        elif event.key == " ":
+            self.held.clear()
+        elif event.key:
+            self.held.add(event.key.lower())
+
+    def on_release(self, event):
+        if event.key:
+            self.held.discard(event.key.lower())
+
+    def keyboard_controller(self, obs):
+        cfg = self.sim.robots[0].cfg
+        v = cfg.max_v * ((bool(self.held & KEY_FORWARD)) - (bool(self.held & KEY_BACK)))
+        w = 1.5 * ((bool(self.held & KEY_LEFT)) - (bool(self.held & KEY_RIGHT)))
+        return (v, w)
+
+    # ---------- animation ----------
+    def update(self, _frame=None):
+        if self.stop_requested:                      # Ctrl+C was pressed
+            plt.close(self.fig)
+            return []
+        for _ in range(self.steps_per_frame):
+            if self.max_time is not None and self.sim.t >= self.max_time - 1e-9:
+                break                                # finished: robot stays still
+            self.sim.step(self.controllers)
+        self.draw()
+        return []
+
+    def finished(self):
+        return self.max_time is not None and self.sim.t >= self.max_time - 1e-9
+
+    def draw(self):
+        for patch, m in zip(self.moving_patches, self.sim.world.moving):
+            patch.center = (m.x, m.y)
+        for i, r in enumerate(self.sim.robots):
+            crashed = self.sim.collided[r.id]
+            self.robot_patches[i].center = (r.x, r.y)
+            self.robot_patches[i].set_color("tab:red" if crashed else "tab:blue")
+            self.heading_lines[i].set_data([r.x, r.x + r.cfg.radius * math.cos(r.theta)],
+                                           [r.y, r.y + r.cfg.radius * math.sin(r.theta)])
+            d = self.sim.distances[r.id]
+            for line, ((sx, sy), (ex, ey)) in zip(self.ray_lines[i], self.sim.tof[r.id].rays(r, d)):
+                line.set_data([sx, ex], [sy, ey])
+            xs, ys = self.trail_xy[i]
+            xs.append(r.x)
+            ys.append(r.y)
+            self.trails[i].set_data(xs, ys)
+        r = self.sim.robots[0]
+        d = self.sim.distances[r.id]
+        status = "  CRASHED!" if self.sim.collided[r.id] else ""
+        if self.finished():
+            status += "  DONE - press Q or close the window"
+        self.info.set_text(
+            f"t={self.sim.t:5.1f}s  x={r.x:.2f} y={r.y:.2f} th={math.degrees(r.theta):4.0f}deg  "
+            f"v={r.v:.2f} w={r.omega:.2f}\n"
+            f"ToF front={d[0]:.2f} left={d[1]:.2f} right={d[2]:.2f} m{status}")
+
+    def save(self):
+        if not self.saved and self.sim.log:
+            self.sim.save_csv(self.log_path)
+            self.saved = True
+            print(f"CSV log saved to {self.log_path} ({len(self.sim.log)} rows)")
+
+    def run(self):
+        # Ctrl+C: ask the animation to close the window at its next frame,
+        # instead of crashing in the middle of drawing.
+        signal.signal(signal.SIGINT, lambda *_: setattr(self, "stop_requested", True))
+        self.anim = FuncAnimation(self.fig, self.update, interval=40,
+                                  cache_frame_data=False)
+        plt.show()
+        self.save()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="M10 live simulator view")
+    parser.add_argument("--script", action="store_true", help="scripted square drive")
+    parser.add_argument("--seed", type=int, default=1)
+    args = parser.parse_args(argv)
+
+    sim = Simulation(default_arena(), seed=args.seed)
+    sim.add_robot(DiffDriveRobot(0.3, 1.5, 0.0))
+    if args.script:
+        # one full square (4 sides x 4 s), then the robot stops
+        Viewer(sim, controllers={0: square_script}, log_name="scripted_square_live",
+               max_time=16.0).run()
+    else:
+        print(__doc__)
+        Viewer(sim).run()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
