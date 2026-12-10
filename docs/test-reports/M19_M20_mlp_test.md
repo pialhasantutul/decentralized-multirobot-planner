@@ -71,6 +71,8 @@ Commands: `python run_trials.py --robots 5 --planner <name> --workers 4` (names:
 ### Safety check (`--planner mlp_int8_shield`)
 The MLP has never "seen" the boxes: base14 contains only the 3 ToF rays, so its rare crashes are mostly box corners in the blind spots between the rays. The safety check imagines the MLP's command for 2 s, exactly like one DWA arc, and tests it against the known map and the neighbours' broadcast paths. If the arc is not safe, it tries 8 nearby commands (slower, turning more) and takes the first safe one. That is 9 arcs instead of DWA's 147, with no scoring: the MLP still decides where to go. Result: **0 collisions** in 1,500 robot runs, at the cost of more timeouts (robots wait more). For the real robot this is the recommended setting: a timeout is a failed trial, a crash can break the robot.
 
+**Update (M20b, 2026-12-10):** the shield now hands an unsafe tick to the full DWA expert instead of trying 8 fixed commands. 5 robots 99.6 %, 10 robots 94.7 %, still 0 collisions. See [M20b](M20b_shield_dwa_fallback_test.md). The old shield is `--planner mlp_int8_shield_arcs` and gives the numbers in the table above.
+
 ## Analysis
 1. **The MLP learned the expert's behaviour.** With 5 robots the int8 MLP is within 0.4 % of the expert (97.6 % vs 98.0 %, ±1 % noise) and far above the rule-based baseline (84.8 %).
 2. **DAgger is what made it work:** 74.0 % → 97.2 % with 5 robots, 55.5 % → 91.5 % with 10. Behaviour cloning alone is even worse than the simple rules.

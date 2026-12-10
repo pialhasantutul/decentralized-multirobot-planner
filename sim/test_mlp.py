@@ -233,6 +233,70 @@ class TestPlanners(unittest.TestCase):
         self.assertTrue(rows[0]["success"])
 
 
+class _Const:
+    """Fake policy: always the same (v/0.2, omega/2.0) output."""
+    sizes = [14, 2]
+    feature_set = "base14"
+
+    def __init__(self, v, w=0.0):
+        self.y = np.array([[v / 0.2, w / 2.0]], np.float32)
+
+    def __call__(self, X):
+        return self.y
+
+
+class TestShield(unittest.TestCase):
+    """M20b: the shield keeps a safe MLP command, and hands an unsafe one to DWA."""
+
+    def _planner(self, v, mode="dwa", box=None):
+        w = World(3, 3)
+        if box:
+            w.add_box(Box.from_center(*box))
+        return MLPPlanner([(0.5, 1.5), (2.5, 1.5)], policy=_Const(v), world_map=w,
+                          shield=True, shield_mode=mode)
+
+    def test_safe_command_is_kept(self):
+        p = self._planner(0.15)
+        v, w = p(obs(0.0, 0.5, 1.5, 0.0, v=0.15))
+        self.assertAlmostEqual(v, 0.15, places=5)
+        self.assertAlmostEqual(w, 0.0, places=5)
+        self.assertEqual(p.shield_fixes, 0)
+
+    def test_unsafe_command_goes_to_dwa(self):
+        # a box 0.3 m ahead and the MLP says "full speed straight on"
+        p = self._planner(0.2, box=(0.95, 1.5, 0.2, 0.6))
+        o = obs(0.0, 0.5, 1.5, 0.0, v=0.2)
+        v, w = p(o)
+        self.assertEqual(p.shield_fixes, 1)
+        # the answer is exactly what the DWA expert picks in this state
+        ref = self._planner(0.2, box=(0.95, 1.5, 0.2, 0.6))
+        ref._obs = o
+        ref._perceive(o)
+        ev, ew = ref._choose(o)
+        self.assertAlmostEqual(v, ev, places=6)
+        self.assertAlmostEqual(w, ew, places=6)
+        self.assertLess(v, 0.2)
+
+    def test_dwa_shield_robot_with_reckless_policy_never_crashes(self):
+        # the policy always drives full speed straight; a box is on the way
+        w = World(3, 3)
+        w.add_box(Box.from_center(1.5, 1.5, 0.3, 0.3))
+        path = [(0.5, 1.4), (1.5, 1.0), (2.5, 1.4)]
+        tasks = [((0.5, 1.4), 0.0, (2.5, 1.4), path)]
+        for mode in ("dwa", "arcs"):
+            rows = run_multi_trial(w, tasks, MLPPlanner, seed=3, time_limit=20,
+                                   planner_kwargs=dict(policy=_Const(0.2), shield=True,
+                                                       shield_mode=mode))
+            self.assertFalse(rows[0]["collided"], mode)
+
+    def test_batch_planner_uses_dwa_shield(self):
+        from multi_trials import PLANNER_KWARGS
+        self.assertTrue(PLANNER_KWARGS["mlp_int8_shield"]["shield"])
+        self.assertEqual(MLPPlanner([(0, 0), (1, 0)], policy=_Const(0.1)).shield_mode, "dwa")
+        rows = run_multi_batch(2, 3, seed=2, planner="mlp_int8_shield")
+        self.assertFalse(any(r["collided"] for r in rows))
+
+
 class TestPipeline(unittest.TestCase):
     def test_collect_train_and_drive(self):
         X, Y, ok = collect(2, robots=(3,), seed=11)

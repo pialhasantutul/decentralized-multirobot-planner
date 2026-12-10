@@ -228,7 +228,7 @@ if __name__ == "__main__":
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--planner", choices=["astar_pp", "dwa", "dwa_moving", "dwa_multi",
                                               "rule", "mlp", "mlp_int8", "mlp_shield",
-                                              "mlp_int8_shield"],
+                                              "mlp_int8_shield", "mlp_int8_shield_arcs"],
                     default="astar_pp")
     ap.add_argument("--moving", default="0", help="moving obstacles: 0, 1, or a range like 2-3")
     ap.add_argument("--robots", type=int, default=0,

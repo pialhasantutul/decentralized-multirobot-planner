@@ -44,10 +44,13 @@ GOAL_RADIUS = 0.20
 BROADCAST_PERIOD = 0.1       # 10 Hz (same as the planner tick)
 PLANNERS = {"dwa": DWA, "dwa_moving": DWAMoving, "dwa_multi": DWAMulti,
             "rule": RuleBased, "mlp": MLPPlanner, "mlp_int8": MLPPlanner,
-            "mlp_shield": MLPPlanner, "mlp_int8_shield": MLPPlanner}
+            "mlp_shield": MLPPlanner, "mlp_int8_shield": MLPPlanner,
+            "mlp_int8_shield_arcs": MLPPlanner}
 # extra planner arguments per name (M20: the int8 MLP is the same class)
 PLANNER_KWARGS = {"mlp_int8": {"int8": True}, "mlp_shield": {"shield": True},
-                  "mlp_int8_shield": {"int8": True, "shield": True}}
+                  "mlp_int8_shield": {"int8": True, "shield": True},
+                  # M20 first shield (9 arcs, no DWA fallback), kept to compare with
+                  "mlp_int8_shield_arcs": {"int8": True, "shield": True, "shield_mode": "arcs"}}
 
 
 def random_multi_arena(rng, n_robots, size=3.0, min_boxes=3, max_boxes=5,

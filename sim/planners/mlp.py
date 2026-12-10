@@ -17,7 +17,8 @@ Contents
                run with integer arithmetic (exactly what the C code does), C header
   MLPPlanner   the robot planner: M17 high-level logic + MLP local controller
                (teacher=True also runs the expert, for dataset / DAgger;
-                shield=True checks the MLP's command with one arc, see _shield)
+                shield=True checks the MLP's command with one arc; if it is not
+                safe, DWA drives that tick - see _shield)
 """
 import json
 import math
@@ -256,7 +257,7 @@ class MLPPlanner(LocalSwap):
     With no network (policy=None and model=False) the expert always drives."""
 
     def __init__(self, path, model=None, int8=False, policy=None, teacher=False, beta=0.0,
-                 seed=0, feature_set=None, shield=False, **kwargs):
+                 seed=0, feature_set=None, shield=False, shield_mode="dwa", **kwargs):
         super().__init__(path, **kwargs)
         if policy is None and model is not False:
             policy = load_policy(model, int8)
@@ -268,6 +269,7 @@ class MLPPlanner(LocalSwap):
         self._prev_d = None
         self.infer_s, self.infer_n = 0.0, 0
         self.shield = shield
+        self.shield_mode = shield_mode      # "dwa" (M20b) or "arcs" (first M20 version)
         self.shield_fixes = 0
 
     def _local(self, obs, carrot, expert):
@@ -294,9 +296,15 @@ class MLPPlanner(LocalSwap):
     def _shield(self, obs, v, w):
         """Check the MLP's command with ONE imagined 2 s arc (DWA's test: no contact with
         the known map or a neighbour's predicted path, and able to stop in time).
-        If it fails, try 8 nearby commands (slower / turning more) and take the first
-        safe one; if none is safe, the one that stays furthest away. That is 9 arcs
-        instead of DWA's 147, and no scoring: the MLP still decides where to go."""
+        shield_mode="dwa" (M20b, default): if it fails, the full DWA+ORCA expert picks
+        the command for this one tick (147 arcs, scored). The MLP still drives about
+        95 % of the ticks (5 robots) / 93 % (10 robots), so most ticks cost only 1 arc.
+        Before, a failed check usually ended in "stop and turn"; robots then waited
+        for each other -> timeouts. With DWA as the fallback they keep moving safely:
+        5 robots 96.2 % -> 99.6 %, 10 robots 86.9 % -> 94.7 %, still 0 collisions.
+        shield_mode="arcs" (first M20 version): try 8 nearby commands (slower / turning
+        more) and take the first safe one; if none is safe, the one that stays
+        furthest away. 9 arcs, no scoring."""
         v = min(max(v, 0.0), self.v_max)
         cands = [(v, w), (0.5 * v, w), (0.5 * v, w + 0.8), (0.5 * v, w - 0.8),
                  (0.0, w), (0.0, w + 1.0), (0.0, w - 1.0), (0.0, 1.0), (0.0, -1.0)]
@@ -310,5 +318,7 @@ class MLPPlanner(LocalSwap):
         if ok[0]:
             return v, w
         self.shield_fixes += 1
+        if self.shield_mode == "dwa":
+            return self._choose(obs)
         k = int(np.argmax(ok)) if ok.any() else int(np.argmax(np.minimum(clear, dyn)))
         return float(V[k]), float(W[k])

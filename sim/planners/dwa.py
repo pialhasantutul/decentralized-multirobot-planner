@@ -146,6 +146,11 @@ class DWA:
             self.done = True
             return (0.0, 0.0)
         self._check_stuck(obs)
+        return self._choose(obs)
+
+    def _choose(self, obs):
+        """Steps 2-4: window, arcs, scores -> (v, omega). No memory update and no
+        stuck check (M20: the MLP shield calls this as its fallback)."""
         cx, cy = self.path_follower.lookahead_point(obs.x, obs.y)
 
         V, W = self.window(obs.v, obs.omega)
