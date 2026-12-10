@@ -1,7 +1,7 @@
 # Decentralized Autonomous Multi-Robot Path Planning — Master Roadmap
 
 > ১টি physical robot (ESP32-S3 N16R8, **camera ছাড়া**) + N টি simulated robot · বাজেট ≤ ৳৬,০০০ · Modular, research-oriented
-> Last updated: 2026-12-06 (v3: camera বাদ, ৭ দিনের plan, Pial একা কাজ করছে)
+> Last updated: 2026-12-09 (M16–M17 multi-robot sim, M19–M20 MLP শেষ) · v3: camera বাদ, ৭ দিনের plan, Pial একা কাজ করছে
 > Master copy: Claude project "Path planning robot" → `claude/ROADMAP.md`
 
 ---
@@ -58,7 +58,8 @@ Rule: প্রতিটা module test pass না করলে পরেরট
 | M11 A* + pure pursuit | ✅ 2026-12-06: 100/100 trip, goal-এর গড় 4.5 cm-এর মধ্যে ([report](test-reports/M11_astar_pure_pursuit_test.md)) |
 | M12 DWA | ✅ 2026-12-06: অজানা box-এর ১০০ arena-য় ৮৮% সফল ([report](test-reports/M12_dwa_test.md)); পাশের অন্ধ কোণে ১–৩% ঘষা, FR7 safety stop দিয়ে কমবে |
 | M13 চলন্ত বাধা | ⚠️ 2026-12-06: ১টা চলন্ত বাধায় ৬৬% (লক্ষ্য ৭০%), ২–৩টায় ৫৩%; কারণ ৩টা sensor-এর অন্ধ কোণ ([report](test-reports/M13_moving_obstacles_test.md)); সিদ্ধান্ত: লিখে রেখে M16/M17-এ যাওয়া |
-| M16–M17, M19–M20 | Simulation chat (SIMULATION_BRIEF.md) |
+| M16–M17 Multi-robot | ✅ 2026-12-09: ১০০ trial করে, ধাক্কা ০: ১০টা রোবট 3×3 m-এ ৯৫.৯%, ৫টা রোবট ৯৮.০%, ১০টা রোবট 4×4 m-এ ৯৯.৫% (message ছাড়া: ৫ রোবটে ৮৪%, ১০ রোবটে ৬৮%) ([report](test-reports/M17_multi_robot_test.md)); FR7/FR8 safety layer sim-এ তৈরি |
+| M19–M20 MLP | ✅ 2026-12-09: 3.2 লাখ expert sample + DAgger; 14→32→32→2 int8 MLP (1.8 KB, .tflite 5.5 KB)। ১০০ trial: ৫ রোবটে ৯৭.৬% (expert ৯৮.০%, rule baseline ৮৪.৮%), ১০ রোবটে ৯০.২% (expert ৯৫.৯%); safety check দিলে ধাক্কা ০ ([report](test-reports/M19_M20_mlp_test.md)) |
 | M13 extra | Proposal অনুযায়ী sim-এ ২–৩টা চলন্ত বাধা দিয়েও ১০০ trial, ফল আলাদা লাইনে |
 | M17b 3D demo (optional) | M17-এর পরে: PyBullet বা Webots-এ আসল robot আর arena-র মতো 3D দৃশ্য, একই planner চলবে। সব experiment 2D sim-এই থাকবে |
 | M18 Mixed-reality | Optional |

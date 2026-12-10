@@ -15,6 +15,11 @@ class GridWorld:
         # শুরুতে সব ঘর ফাঁকা (0)
         self.cells = [[0 for _ in range(cols)] for _ in range(rows)]
 
+    def copy(self):
+        other = GridWorld(self.rows, self.cols)
+        other.cells = [row[:] for row in self.cells]
+        return other
+
     def in_bounds(self, cell):
         """ঘরটা কি মানচিত্রের ভেতরে?"""
         r, c = cell

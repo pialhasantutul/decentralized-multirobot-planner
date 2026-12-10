@@ -65,6 +65,10 @@ class DWA:
         self.memory = memory or ObstacleMemory()
         self.done = False
         self.last_best = None          # best arc (for drawing)
+        self.dyn_in_clearance = True   # M13: moving obstacles also count in the clearance score
+        self.flee_moving = True        # M13: no safe arc -> drive away from the moving obstacle
+        self.fallback_dyn_margin = 0.0 # M17: compare both clearances with the same margin
+        self.goal_relax = 0.0          # M17: > 0 -> clearance score fades out this close to the goal
 
     @property
     def goal(self):
@@ -124,6 +128,10 @@ class DWA:
     def _perceive(self, obs):
         self.memory.update(obs)
 
+    def _map_clearance(self, xs, ys):
+        """Clearance of each arc to KNOWN boxes/walls (none in plain DWA: map unknown)."""
+        return np.full(xs.shape[0], np.inf)
+
     def _dynamic_clearance(self, obs, xs, ys):
         """Clearance of each arc to MOVING obstacles (none in plain DWA)."""
         return np.full(xs.shape[0], np.inf)
@@ -151,6 +159,7 @@ class DWA:
             clearance = d.min(axis=(1, 2))
         else:
             clearance = np.full(len(V), np.inf)
+        clearance = np.minimum(clearance, self._map_clearance(xs, ys))
 
         # admissible: no contact, and able to stop before the obstacle
         stop_dist = V ** 2 / (2 * self.accel)
@@ -158,15 +167,17 @@ class DWA:
         dyn = self._dynamic_clearance(obs, xs, ys)
         ok &= dyn > self.safe_dist
         if not ok.any():
-            if np.isfinite(dyn).any():
+            if self.flee_moving and np.isfinite(dyn).any():
                 # a moving obstacle is coming: take the arc that keeps us furthest away
-                k = int(np.argmax(np.minimum(clearance - self.safe_dist, dyn)))
+                k = int(np.argmax(np.minimum(clearance - self.safe_dist,
+                                             dyn - self.fallback_dyn_margin)))
                 self.last_best = (xs[k], ys[k])
                 return (float(V[k]), float(W[k]))
             self.last_best = None
             return (0.0, self._escape_turn(obs))
         static_clearance = clearance
-        clearance = np.minimum(clearance, dyn)
+        if self.dyn_in_clearance:
+            clearance = np.minimum(clearance, dyn)
 
         # scores (each scaled to about 0..1)
         goal_dir = np.arctan2(cy - ys[:, -1], cx - xs[:, -1])
@@ -179,9 +190,13 @@ class DWA:
         clear = np.clip((clearance - self.safe_dist) / self.clear_scale, 0.0, 1.0)
         speed = V / self.v_max
         wh, wp, wc, ws = self.w
+        if self.goal_relax:
+            # close to the goal, being near a box/wall must not stop us from arriving
+            wc *= min(1.0, math.dist((obs.x, obs.y), self.goal) / self.goal_relax)
         score = wh * heading + wp * progress + wc * clear + ws * speed
         score += self._dynamic_score(dyn)
         score[~ok] = -np.inf
+        self.last_scores = (V, W, score, ok)           # for debugging / tests
 
         # near the goal: slow down so we don't overshoot
         k = int(np.argmax(score))

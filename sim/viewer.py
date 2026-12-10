@@ -6,6 +6,8 @@ Run:
     python viewer.py --script   watch the scripted square drive
     python viewer.py --astar    click anywhere: A* plans a path, pure pursuit drives it
     python viewer.py --dwa      random arena with UNKNOWN boxes, DWA drives (--seed N)
+    python viewer.py --multi 5  M17: 5 robots at once, each with its own planner (--seed N)
+    python viewer.py --multi 5 --planner mlp_int8_shield   M20: same, the MLP drives
 
 Stop: press Q or close the window. (Ctrl+C in the terminal also works now
 and exits cleanly.)
@@ -87,6 +89,8 @@ class Viewer:
                                                color="tab:green", visible=False))
         self.follower = None
         self.planning_grid = None
+        self.colors = None           # M17: one colour per robot (set by --multi)
+        self.agents = None
         self.memory_dots = ax.plot([], [], ".", color="red", ms=3)[0]      # DWA memory
         self.best_arc = ax.plot([], [], "-", color="gold", lw=2)[0]        # DWA's chosen arc
         self.info = ax.text(0.02, 1.01, "", transform=ax.transAxes, family="monospace",
@@ -171,7 +175,8 @@ class Viewer:
         for i, r in enumerate(self.sim.robots):
             crashed = self.sim.collided[r.id]
             self.robot_patches[i].center = (r.x, r.y)
-            self.robot_patches[i].set_color("tab:red" if crashed else "tab:blue")
+            base = self.colors[i] if self.colors else "tab:blue"
+            self.robot_patches[i].set_color("black" if crashed else base)
             self.heading_lines[i].set_data([r.x, r.x + r.cfg.radius * math.cos(r.theta)],
                                            [r.y, r.y + r.cfg.radius * math.sin(r.theta)])
             d = self.sim.distances[r.id]
@@ -194,7 +199,13 @@ class Viewer:
         status = "  CRASHED!" if self.sim.collided[r.id] else ""
         if self.finished():
             status += "  DONE - press Q or close the window"
-        if isinstance(ctrl, DWA):
+        if self.agents:
+            done = sum(a.done for a in self.agents.values())
+            crashed = sum(self.sim.collided.values())
+            status = f"  robots at goal {done}/{len(self.agents)}  crashed {crashed}"
+            if done + crashed == len(self.agents):
+                status += "  ALL DONE"
+        elif isinstance(ctrl, DWA):
             gx, gy = ctrl.goal
             status += (f"  goal {math.hypot(r.x - gx, r.y - gy) * 100:.0f} cm  detours {ctrl.detours}"
                        + ("  REACHED" if ctrl.done else ""))
@@ -228,8 +239,41 @@ def main(argv=None):
     parser.add_argument("--script", action="store_true", help="scripted square drive")
     parser.add_argument("--astar", action="store_true", help="click to set an A* goal")
     parser.add_argument("--dwa", action="store_true", help="DWA in a random arena with unknown boxes")
+    parser.add_argument("--multi", type=int, default=0, help="M17: number of robots")
+    parser.add_argument("--arena", type=float, default=3.0, help="M17: arena side (m)")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--planner", default="dwa_multi",
+                        choices=["dwa_multi", "rule", "mlp", "mlp_int8", "mlp_shield", "mlp_int8_shield"],
+                        help="M20: local planner of every robot in --multi mode")
     args = parser.parse_args(argv)
+
+    if args.multi:
+        from comm import InProcessBus
+        from multi_trials import PLANNER_KWARGS, PLANNERS, Agent, random_multi_arena
+        world, _, tasks = random_multi_arena(random.Random(args.seed), args.multi, args.arena)
+        sim = Simulation(world, seed=args.seed)
+        bus = InProcessBus(seed=args.seed)
+        agents = {}
+        for i, (s, h, g, path) in enumerate(tasks):
+            sim.add_robot(DiffDriveRobot(*s, h, robot_id=i))
+            bus.join(i)
+            agents[i] = Agent(i, path, bus, PLANNERS[args.planner], world_map=world,
+                              planner_kwargs=PLANNER_KWARGS.get(args.planner))
+        print(f"{args.multi} robots ({args.planner}), arena {args.seed}. Star = each robot's goal (same colour). "
+              "Black = crashed. Q = quit.")
+        name = "" if args.planner == "dwa_multi" else f"{args.planner}_"
+        view = Viewer(sim, controllers=agents, log_name=f"{name}multi{args.multi}_seed{args.seed}",
+                      log_dir="m17" if not name else "m20", max_time=60.0)
+        view.agents = agents
+        view.colors = [plt.cm.tab10(i % 10) for i in range(args.multi)]
+        for i, (s, h, g, path) in enumerate(tasks):
+            view.ax.plot([g[0]], [g[1]], marker="*", ms=14, color=view.colors[i], ls="")
+            view.trails[i].set_color(view.colors[i])
+        for lines in view.ray_lines:          # rays make 10 robots hard to read
+            for ln in lines:
+                ln.set_alpha(0.3)
+        view.run()
+        return
 
     if args.dwa:
         from run_trials import random_box_arena

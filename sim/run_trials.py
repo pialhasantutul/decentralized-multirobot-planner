@@ -12,6 +12,13 @@ Run:   python run_trials.py                  (M11: 100 trials, known map, A* + p
        python run_trials.py --planner dwa --moving 2-3   (M13 extra: 2 or 3 moving obstacles)
        python run_trials.py --planner dwa_moving --moving 1   (M13: DWA + moving-obstacle prediction)
        python run_trials.py --n 20 --seed 5
+       python run_trials.py --robots 5                   (M17: 5 robots at once, DWA + ORCA)
+       python run_trials.py --robots 10 --workers 4      (M17: 10 robots, 4 CPU cores)
+       python run_trials.py --robots 5 --planner dwa     (M17 baseline: robots ignore messages)
+       python run_trials.py --robots 5 --planner mlp     (M20: trained MLP instead of DWA+ORCA)
+       python run_trials.py --robots 5 --planner mlp_int8   (M20: the int8 MLP, as on the ESP32)
+       python run_trials.py --robots 5 --planner mlp_int8_shield   (M20: int8 MLP + 9-arc safety check)
+       python run_trials.py --robots 5 --planner rule    (baseline: fixed-threshold rules)
 """
 import argparse
 import csv
@@ -219,9 +226,35 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--planner", choices=["astar_pp", "dwa", "dwa_moving"], default="astar_pp")
+    ap.add_argument("--planner", choices=["astar_pp", "dwa", "dwa_moving", "dwa_multi",
+                                              "rule", "mlp", "mlp_int8", "mlp_shield",
+                                              "mlp_int8_shield"],
+                    default="astar_pp")
     ap.add_argument("--moving", default="0", help="moving obstacles: 0, 1, or a range like 2-3")
+    ap.add_argument("--robots", type=int, default=0,
+                    help="M17: number of robots driving at the same time (e.g. 5 or 10)")
+    ap.add_argument("--arena", type=float, default=3.0, help="M17: arena side in metres")
+    ap.add_argument("--loss", type=float, default=0.0, help="M17: packet loss 0..1")
+    ap.add_argument("--workers", type=int, default=1, help="M17: CPU cores to use")
+    ap.add_argument("--model", default=None, help="M20: MLP model .npz (default ai/models/mlp_policy.npz)")
     args = ap.parse_args()
+    if (args.planner in ("dwa_multi", "rule") or args.planner.startswith("mlp")) and not args.robots:
+        ap.error(f"--planner {args.planner} needs --robots N (e.g. --robots 5)")
+    if args.robots:
+        from multi_trials import multi_summary, run_multi_batch
+        planner = "dwa_multi" if args.planner == "astar_pp" else args.planner
+        tag = f"_loss{args.loss:g}" if args.loss else ""
+        if args.model:
+            tag += "_" + Path(args.model).stem
+        folder = "m20" if planner == "rule" or planner.startswith("mlp") else "m17"
+        out = (REPO_ROOT / "experiments" / folder /
+               f"{planner}_{args.robots}robots_arena{args.arena:g}{tag}_seed{args.seed}.csv")
+        res = run_multi_batch(args.n, args.robots, args.seed, args.arena, planner, out,
+                              loss=args.loss, workers=args.workers,
+                              planner_kwargs={"model": args.model} if args.model else None)
+        print(multi_summary(res))
+        print(f"CSV saved to {out}")
+        raise SystemExit(0)
     if args.planner in ("dwa", "dwa_moving"):
         planner = DWAMoving if args.planner == "dwa_moving" else DWA
         lo, _, hi = args.moving.partition("-")
