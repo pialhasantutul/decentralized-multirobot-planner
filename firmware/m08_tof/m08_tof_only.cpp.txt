@@ -1,0 +1,120 @@
+// M08: three VL53L0X time-of-flight sensors on one I2C bus (with the MPU6050).
+// Wiring: all VIN -> 3V3, GND -> GND, SDA -> GPIO 9, SCL -> GPIO 8 (as on this robot)
+//         XSHUT: LEFT -> GPIO 12, FRONT -> GPIO 13, RIGHT -> not connected
+// All three sensors start at address 0x29, so we wake them one by one and give new addresses:
+//   RIGHT -> 0x30 (always on), FRONT -> 0x31, LEFT -> 0x32
+#include <Arduino.h>
+#include <Wire.h>
+#include <VL53L0X.h>
+
+const int SDA_PIN = 9, SCL_PIN = 8;
+const int XSHUT_LEFT = 12, XSHUT_FRONT = 13;
+const int STOP_MM = 100;                       // safety rule FR7: stop if anything closer than 10 cm
+
+VL53L0X tofL, tofF, tofR;
+bool okL = false, okF = false, okR = false;
+bool fndR = false, fndF = false, fndL = false;   // answered at 0x29 when woken one by one
+
+bool initSensor(VL53L0X &s, uint8_t newAddr, const char *name) {
+  s.setTimeout(100);
+  if (!s.init()) { Serial.printf("  %s: init FAILED\n", name); return false; }
+  s.setAddress(newAddr);
+  s.setMeasurementTimingBudget(33000);         // 33 ms -> ~30 Hz
+  s.startContinuous();
+  Serial.printf("  %s: OK at 0x%02X\n", name, newAddr);
+  return true;
+}
+
+void scanBus() {
+  Serial.print("I2C devices:");
+  for (uint8_t a = 1; a < 127; a++) { Wire.beginTransmission(a); if (Wire.endTransmission() == 0) Serial.printf(" 0x%02X", a); }
+  Serial.println("   (expect 0x30 0x31 0x32 = ToF, 0x68 = IMU)");
+}
+
+int readMM(VL53L0X &s, bool ok) {
+  if (!ok) return -1;
+  int d = s.readRangeContinuousMillimeters();
+  if (s.timeoutOccurred() || d >= 8000) return -1;   // -1 = nothing in range / error
+  return d;
+}
+
+// ---- raw helpers for diagnosis (work even if the full init fails) ----
+int readReg8(uint8_t addr, uint8_t reg) {
+  Wire.beginTransmission(addr); Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return -1;
+  if (Wire.requestFrom((int)addr, 1) != 1) return -1;
+  return Wire.read();
+}
+bool present(uint8_t addr) { Wire.beginTransmission(addr); return Wire.endTransmission() == 0; }
+void report(const char *stage) {
+  Serial.printf("  [%s] 0x29:%s  0x30:%s  0x31:%s  0x32:%s  IMU 0x68:%s",
+    stage, present(0x29) ? "YES" : "no", present(0x30) ? "YES" : "no", present(0x31) ? "YES" : "no",
+    present(0x32) ? "YES" : "no", present(0x68) ? "YES" : "no");
+  int id = readReg8(0x29, 0xC0);
+  if (id >= 0) Serial.printf("   model-ID@0x29 = 0x%02X %s", id, id == 0xEE ? "(VL53L0X OK)" : "(unexpected)");
+  Serial.println();
+}
+bool moveTo(uint8_t newAddr) {                 // move the sensor now at 0x29 to newAddr (raw register 0x8A)
+  if (!present(0x29)) return false;
+  Wire.beginTransmission(0x29); Wire.write(0x8A); Wire.write(newAddr & 0x7F); Wire.endTransmission();
+  delay(5); return present(newAddr);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(XSHUT_LEFT, OUTPUT); pinMode(XSHUT_FRONT, OUTPUT);
+  digitalWrite(XSHUT_LEFT, LOW); digitalWrite(XSHUT_FRONT, LOW);   // LEFT and FRONT asleep
+  delay(6000);   // give the Serial Monitor time to open
+  Wire.begin(SDA_PIN, SCL_PIN, 100000);
+  Serial.println("\n===== M08 3x VL53L0X (diagnostic) =====");
+
+  Serial.println("Step 1: only RIGHT awake (no XSHUT)");
+  report("RIGHT only");
+  bool rOK = moveTo(0x30);
+  Serial.printf("  RIGHT -> 0x30 : %s\n", rOK ? "OK" : "NOT FOUND");
+
+  Serial.println("Step 2: wake FRONT (GPIO 13)");
+  digitalWrite(XSHUT_FRONT, HIGH); delay(20);
+  report("+FRONT");
+  bool fOK = moveTo(0x31);
+  Serial.printf("  FRONT -> 0x31 : %s\n", fOK ? "OK" : "NOT FOUND");
+
+  Serial.println("Step 3: wake LEFT (GPIO 12)");
+  digitalWrite(XSHUT_LEFT, HIGH); delay(20);
+  report("+LEFT");
+  bool lOK = moveTo(0x32);
+  Serial.printf("  LEFT  -> 0x32 : %s\n", lOK ? "OK" : "NOT FOUND");
+
+  Serial.println("Step 4: full init of each found sensor");
+  Wire.setClock(400000);
+  auto start = [](VL53L0X &t, uint8_t a, bool found, const char *n) -> bool {
+    if (!found) { Serial.printf("  %s: skipped\n", n); return false; }
+    t.setAddress(a); t.setTimeout(100);
+    if (!t.init()) { Serial.printf("  %s: init FAILED at 0x%02X\n", n, a); return false; }
+    t.setMeasurementTimingBudget(33000); t.startContinuous();
+    Serial.printf("  %s: OK at 0x%02X\n", n, a); return true;
+  };
+  fndR = rOK; fndF = fOK; fndL = lOK;
+  okR = start(tofR, 0x30, rOK, "RIGHT");
+  okF = start(tofF, 0x31, fOK, "FRONT");
+  okL = start(tofL, 0x32, lOK, "LEFT ");
+  scanBus();
+  Serial.println("\nPut a book in front of each sensor at 10, 30 and 50 cm (measure with a ruler).\n");
+}
+
+void loop() {
+  int l = readMM(tofL, okL), f = readMM(tofF, okF), r = readMM(tofR, okR);
+  bool stop = (l >= 0 && l < STOP_MM) || (f >= 0 && f < STOP_MM) || (r >= 0 && r < STOP_MM);
+  auto show = [](int v) { static char b[3][12]; static int i = 0; i = (i + 1) % 3;
+    if (v < 0) snprintf(b[i], 12, "  ---  "); else snprintf(b[i], 12, "%4d mm", v); return b[i]; };
+  Serial.printf("LEFT %s | FRONT %s | RIGHT %s   %s\n", show(l), show(f), show(r), stop ? "<< STOP (<10 cm)" : "");
+  static uint32_t lastDiag = 0;
+  if (millis() - lastDiag > 4000) {             // repeat the diagnosis so it is always on screen
+    lastDiag = millis();
+    Serial.printf("== DIAG: woke-up R=%s F=%s L=%s | init R=%s F=%s L=%s | XSHUT F(13)=%d L(12)=%d\n",
+      fndR ? "yes" : "NO", fndF ? "yes" : "NO", fndL ? "yes" : "NO",
+      okR ? "OK" : "FAIL", okF ? "OK" : "FAIL", okL ? "OK" : "FAIL", digitalRead(XSHUT_FRONT), digitalRead(XSHUT_LEFT));
+    report("bus now");
+  }
+  delay(500);
+}

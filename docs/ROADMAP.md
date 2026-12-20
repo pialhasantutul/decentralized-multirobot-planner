@@ -1,8 +1,24 @@
 # Decentralized Autonomous Multi-Robot Path Planning — Master Roadmap
 
 > ১টি physical robot (ESP32-S3 N16R8, **camera ছাড়া**) + N টি simulated robot · বাজেট ≤ ৳৬,০০০ · Modular, research-oriented
-> Last updated: 2026-12-09 (M16–M17 multi-robot sim, M19–M20 MLP শেষ) · v3: camera বাদ, ৭ দিনের plan, Pial একা কাজ করছে
+> Last updated: 2026-12-06 (v3: camera বাদ, ৭ দিনের plan, Pial একা কাজ করছে)
 > Master copy: Claude project "Path planning robot" → `claude/ROADMAP.md`
+
+---
+
+## 🚨 v4 (2026-12-13): Final presentation মঙ্গলবার 15 Dec — শেষ ২.৫ দিনের plan
+
+**Status (13 Dec 00:30):** M00, M01, M06, M07 ✅ · M03/M04/M05 🟡 (Cell 2 = 2.5 V, VM wiring drop) · M08 ToF next · Simulation/AI = sim chat।
+
+| কখন | কাজ | Fallback |
+|---|---|---|
+| রবি (13) | M08 3× ToF + safety stop → on-robot go-to-goal (odometry) + obstacle avoidance (rule-based baseline, তারপর DWA-lite) | DWA না হলে rule-based দিয়েই demo |
+| রবি রাত | Power for demo: power bank (VM) বা Cell 2 ঠিক করে battery | 5 V adapter + লম্বা তার |
+| সোম (14) | MLP (sim chat থেকে) ESP32-এ deploy; trials: static obstacle ×10, moving obstacle ×10, AI vs baseline; demo video | AI শুধু simulation-এ দেখানো, robot-এ DWA/rule |
+| সোম রাত | Slides + report (results, video, proposal-এর পরিবর্তন: camera বাদ, ১ physical robot) | — |
+| মঙ্গল (15) | Rehearsal + presentation | — |
+
+Mixed-reality (M18) আর camera বাদ। Must-have: robot goal-এ যায় + বাধা এড়ায় (video), sim-এ multi-robot + MLP, results table।
 
 ---
 
@@ -54,14 +70,7 @@ Rule: প্রতিটা module test pass না করলে পরেরট
 | M07 IMU + Odometry | ১ m-এ error < 8 cm, 360°-এ < 10° |
 | M08 3× ToF | ৩টা address, ±3 cm |
 | M09 Safety + Logger | FR7, FR9 |
-| M10 2D simulator | ✅ 2026-12-06: 62 test pass ([report](test-reports/M10_simulator_test.md)) |
-| M11 A* + pure pursuit | ✅ 2026-12-06: 100/100 trip, goal-এর গড় 4.5 cm-এর মধ্যে ([report](test-reports/M11_astar_pure_pursuit_test.md)) |
-| M12 DWA | ✅ 2026-12-06: অজানা box-এর ১০০ arena-য় ৮৮% সফল ([report](test-reports/M12_dwa_test.md)); পাশের অন্ধ কোণে ১–৩% ঘষা, FR7 safety stop দিয়ে কমবে |
-| M13 চলন্ত বাধা | ⚠️ 2026-12-06: ১টা চলন্ত বাধায় ৬৬% (লক্ষ্য ৭০%), ২–৩টায় ৫৩%; কারণ ৩টা sensor-এর অন্ধ কোণ ([report](test-reports/M13_moving_obstacles_test.md)); সিদ্ধান্ত: লিখে রেখে M16/M17-এ যাওয়া |
-| M16–M17 Multi-robot | ✅ 2026-12-09: ১০০ trial করে, ধাক্কা ০: ১০টা রোবট 3×3 m-এ ৯৫.৯%, ৫টা রোবট ৯৮.০%, ১০টা রোবট 4×4 m-এ ৯৯.৫% (message ছাড়া: ৫ রোবটে ৮৪%, ১০ রোবটে ৬৮%) ([report](test-reports/M17_multi_robot_test.md)); FR7/FR8 safety layer sim-এ তৈরি |
-| M19–M20 MLP | ✅ 2026-12-09: 3.2 লাখ expert sample + DAgger; 14→32→32→2 int8 MLP (1.8 KB, .tflite 5.5 KB)। ১০০ trial: ৫ রোবটে ৯৭.৬% (expert ৯৮.০%, rule baseline ৮৪.৮%), ১০ রোবটে ৯০.২% (expert ৯৫.৯%); safety check দিলে ধাক্কা ০ ([report](test-reports/M19_M20_mlp_test.md)) |
-| M13 extra | Proposal অনুযায়ী sim-এ ২–৩টা চলন্ত বাধা দিয়েও ১০০ trial, ফল আলাদা লাইনে |
-| M17b 3D demo (optional) | M17-এর পরে: PyBullet বা Webots-এ আসল robot আর arena-র মতো 3D দৃশ্য, একই planner চলবে। সব experiment 2D sim-এই থাকবে |
+| M10–M13, M16–M17, M19–M20 | Simulation chat (SIMULATION_BRIEF.md) |
 | M18 Mixed-reality | Optional |
 | M21 Deploy MLP | ≤ 50 ms inference (AIR1) |
 | M22 Experiments | AIR4–AIR7 |

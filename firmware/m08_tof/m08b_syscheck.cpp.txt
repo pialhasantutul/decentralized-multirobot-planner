@@ -1,0 +1,234 @@
+// M08b: FULL ROBOT SYSTEM CHECK on USB power (no battery -> motors are not driven)
+// Checks: 3x VL53L0X ToF, MPU6050 gyro, both wheel encoders, I2C bus.
+// Wiring: I2C SDA=9 SCL=8 | XSHUT LEFT=12 FRONT=13 RIGHT=none | ENC L=10 R=11
+// ToF addresses: RIGHT 0x30, FRONT 0x31, LEFT 0x32 | IMU 0x68
+// (ToF-only version kept in ../m08_tof_only.cpp.txt)
+#include <Arduino.h>
+#include <Wire.h>
+#include <VL53L0X.h>
+
+const int SDA_PIN = 9, SCL_PIN = 8;
+const int XSHUT_LEFT = 12, XSHUT_FRONT = 13;
+const int ENC_L = 10, ENC_R = 11;
+const int MOTOR_PINS[] = {4, 5, 6, 7, 15, 16, 17};   // TB6612: keep everything LOW (motors off)
+const int STOP_MM = 100;
+
+VL53L0X tofL, tofF, tofR;
+bool okL = false, okF = false, okR = false;
+bool fndR = false, fndF = false, fndL = false;
+bool swapFound = false; int foundSda = -1, foundScl = -1;
+bool imuOK = false; uint8_t imuAddr = 0x68, imuWho = 0;
+const float DEADBAND = 0.5f;   // dps: ignore tiny gyro noise when still
+float gyroBias = 0, heading = 0; uint32_t lastGyroUs = 0;
+
+// ---------------- encoders (rising edge, 4 ms debounce = filter B from M05) ----------------
+volatile long ticksL = 0, ticksR = 0; volatile uint32_t lastL = 0, lastR = 0;
+void IRAM_ATTR isrL() { uint32_t t = micros(); if (t - lastL > 4000) { ticksL++; lastL = t; } }
+void IRAM_ATTR isrR() { uint32_t t = micros(); if (t - lastR > 4000) { ticksR++; lastR = t; } }
+
+// ---------------- I2C helpers ----------------
+bool present(uint8_t a) { Wire.beginTransmission(a); return Wire.endTransmission() == 0; }
+int readReg8(uint8_t a, uint8_t r) {
+  Wire.beginTransmission(a); Wire.write(r);
+  if (Wire.endTransmission(false) != 0) return -1;
+  if (Wire.requestFrom((int)a, 1) != 1) return -1;
+  return Wire.read();
+}
+void writeReg8(uint8_t a, uint8_t r, uint8_t v) { Wire.beginTransmission(a); Wire.write(r); Wire.write(v); Wire.endTransmission(); }
+void scanBus() {
+  Serial.print("  I2C devices:");
+  for (uint8_t a = 1; a < 127; a++) if (present(a)) Serial.printf(" 0x%02X", a);
+  Serial.println("   (expect 0x30 0x31 0x32 = ToF, 0x68 = IMU)");
+}
+bool moveTo(uint8_t newAddr) {                  // sensor now at 0x29 -> newAddr
+  if (!present(0x29)) return false;
+  int id = readReg8(0x29, 0xC0);
+  Serial.printf("    found at 0x29, model-ID 0x%02X %s\n", id, id == 0xEE ? "(VL53L0X OK)" : "(UNEXPECTED)");
+  writeReg8(0x29, 0x8A, newAddr & 0x7F); delay(5);
+  return present(newAddr);
+}
+bool startTof(VL53L0X &t, uint8_t a, bool found, const char *n) {
+  if (!found) { Serial.printf("  %s: not found -> skipped\n", n); return false; }
+  t.setAddress(a); t.setTimeout(100);
+  if (!t.init()) { Serial.printf("  %s: init FAILED at 0x%02X\n", n, a); return false; }
+  t.setMeasurementTimingBudget(33000); t.startContinuous();
+  Serial.printf("  %s: OK at 0x%02X\n", n, a); return true;
+}
+int readMM(VL53L0X &s, bool ok) {
+  if (!ok) return -1;
+  int d = s.readRangeContinuousMillimeters();
+  if (s.timeoutOccurred() || d >= 8000) return -1;
+  return d;
+}
+
+// ---------------- MPU6050 ----------------
+float gyroZdps() {
+  Wire.beginTransmission(imuAddr); Wire.write(0x47);
+  if (Wire.endTransmission(false) != 0) return NAN;
+  if (Wire.requestFrom((int)imuAddr, 2) != 2) return NAN;
+  int16_t raw = (Wire.read() << 8) | Wire.read();
+  return raw / 65.5f;                            // +-500 dps range
+}
+
+
+// ---------------- motor test (needs battery on TB6612 VM) ----------------
+const int PWMA = 4, AIN1 = 5, AIN2 = 6, PWMB = 7, BIN1 = 15, BIN2 = 16, STBY = 17;
+const int TEST_PWM = 180, MAX_PWM = 180;
+const bool MOTOR_TEST_ENABLED = false;          // off while we work on the MPU
+void motor(int pwmPin, int in1, int in2, int pwm) {
+  pwm = constrain(pwm, -MAX_PWM, MAX_PWM);
+  digitalWrite(in1, pwm > 0); digitalWrite(in2, pwm < 0);
+  analogWrite(pwmPin, abs(pwm));
+}
+void phase(const char *name, int pl, int pr) {
+  noInterrupts(); long l0 = ticksL, r0 = ticksR; interrupts();
+  Serial.printf("  >> %s ... ", name);
+  motor(PWMA, AIN1, AIN2, pl); motor(PWMB, BIN1, BIN2, pr);
+  delay(2000);
+  motor(PWMA, AIN1, AIN2, 0); motor(PWMB, BIN1, BIN2, 0);
+  noInterrupts(); long dl = ticksL - l0, dr = ticksR - r0; interrupts();
+  Serial.printf("ticks L=%ld R=%ld  (%s)\n", dl, dr,
+    (pl && dl < 5) || (pr && dr < 5) ? "WHEEL DID NOT TURN?" : "ok");
+  delay(1500);
+}
+void motorTest() {
+  Serial.println("\n===== MOTOR TEST (wheels in the air!) — watch which wheel turns and which way =====");
+  digitalWrite(STBY, HIGH);
+  phase("1 LEFT  forward ", TEST_PWM, 0);
+  phase("2 LEFT  backward", -TEST_PWM, 0);
+  phase("3 RIGHT forward ", 0, TEST_PWM);
+  phase("4 RIGHT backward", 0, -TEST_PWM);
+  phase("5 BOTH  forward ", TEST_PWM, TEST_PWM);
+  digitalWrite(STBY, LOW);
+  Serial.println("===== MOTOR TEST DONE. Hand in front of FRONT sensor for 2 s to run again =====\n");
+}
+
+void setup() {
+  Serial.begin(115200);
+  for (int p : MOTOR_PINS) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }   // STBY low = driver off
+  pinMode(XSHUT_LEFT, OUTPUT); pinMode(XSHUT_FRONT, OUTPUT);
+  digitalWrite(XSHUT_LEFT, LOW); digitalWrite(XSHUT_FRONT, LOW);
+  pinMode(ENC_L, INPUT_PULLUP); pinMode(ENC_R, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC_L), isrL, RISING);
+  attachInterrupt(digitalPinToInterrupt(ENC_R), isrR, RISING);
+  delay(6000);                                   // time for the Serial Monitor to open
+  Wire.begin(SDA_PIN, SCL_PIN, 100000);
+
+  Serial.println("\n===== M08b FULL ROBOT CHECK (USB power) =====");
+  Serial.println("[1] ToF RIGHT (always on)");
+  fndR = moveTo(0x30);
+  if (!fndR && present(0x30)) { Serial.println("    already at 0x30 (kept from last run)"); fndR = true; }
+  Serial.println("[2] ToF FRONT (XSHUT GPIO 13)");
+  digitalWrite(XSHUT_FRONT, HIGH); delay(20); fndF = moveTo(0x31);
+  Serial.println("[3] ToF LEFT (XSHUT GPIO 12)");
+  digitalWrite(XSHUT_LEFT, HIGH); delay(20); fndL = moveTo(0x32);
+  Wire.setClock(400000);
+  okR = startTof(tofR, 0x30, fndR, "RIGHT");
+  okF = startTof(tofF, 0x31, fndF, "FRONT");
+  okL = startTof(tofL, 0x32, fndL, "LEFT ");
+
+  Serial.println("[4] IMU MPU6050");
+  // Test: is the MPU wired with SDA/SCL swapped compared to the ToF sensors?
+  Wire.end(); Wire.begin(SCL_PIN, SDA_PIN, 100000); delay(10);       // SDA=8, SCL=9
+  bool swapped68 = present(0x68) || present(0x69);
+  Serial.printf("  swapped-pin test (SDA=8,SCL=9): IMU %s\n", swapped68 ? "FOUND -> MPU SDA/SCL wires are SWAPPED" : "not found");
+  swapFound = swapped68;
+  if (!swapped68 && !(present(0x68))) {
+    // brute-force: is the MPU on some other free pin pair?
+    const int cand[] = {1, 2, 8, 9, 14, 18, 21, 38, 39, 40, 41, 42, 47};
+    Serial.print("  searching other pins for MPU...");
+    for (int a : cand) for (int b : cand) if (a != b) {
+      Wire.end(); Wire.begin(a, b, 100000); delay(2);
+      if (present(0x68) || present(0x69)) { Serial.printf(" FOUND on SDA=%d SCL=%d", a, b); foundSda = a; foundScl = b; }
+    }
+    Serial.println(foundSda < 0 ? " not on any free pin -> no power / loose wire / dead module" : "");
+  }
+  Wire.end(); Wire.begin(SDA_PIN, SCL_PIN, 400000); delay(10);       // back to normal
+  if (!present(0x68) && present(0x69)) imuAddr = 0x69;
+  int w = readReg8(imuAddr, 0x75); imuWho = w < 0 ? 0 : w;
+  imuOK = w >= 0;
+  if (imuOK) {
+    writeReg8(imuAddr, 0x6B, 0x00); delay(50);   // wake
+    writeReg8(imuAddr, 0x1B, 0x08);              // +-500 dps
+    Serial.printf("  IMU OK at 0x%02X, WHO_AM_I=0x%02X. Calibrating 5 s - DO NOT TOUCH the robot...\n", imuAddr, imuWho);
+    float s = 0; int n = 0;
+    for (uint32_t t0 = millis(); millis() - t0 < 5000; delay(5)) { float g = gyroZdps(); if (!isnan(g)) { s += g; n++; } }
+    gyroBias = n ? s / n : 0;
+    Serial.printf("  gyro bias = %.2f dps\n", gyroBias);
+    // ---- drift test: 10 s still ----
+    Serial.println("  DRIFT TEST: 10 s - still DO NOT TOUCH...");
+    float h = 0; uint32_t last = micros();
+    for (uint32_t t0 = millis(); millis() - t0 < 10000; delay(5)) {
+      uint32_t n2 = micros(); float d = (n2 - last) / 1e6f; last = n2;
+      float g = gyroZdps(); if (!isnan(g)) { g -= gyroBias; if (fabsf(g) < DEADBAND) g = 0; h += g * d; }
+    }
+    Serial.printf("  DRIFT RESULT: %.2f deg in 10 s  (%s)\n", h, fabsf(h) < 2 ? "GOOD" : "TOO MUCH - robot moved?");
+    Serial.println("  >>> NOW turn the robot 90 deg by hand. heading below should read about 90 <<<");
+  } else Serial.println("  IMU NOT FOUND (check VCC/GND/SDA 9/SCL 8)");
+  lastGyroUs = micros();
+
+  Serial.println("[5] Encoders: turn each wheel ONE full turn by hand -> expect about 20 ticks");
+  Serial.println("[6] Motors: test DISABLED for now (MPU work)");
+  scanBus();
+  Serial.println("Now: hand in front of each ToF, rotate robot 90 deg, turn the wheels.\n");
+}
+
+void loop() {
+  uint32_t now = micros();
+  float dt = (now - lastGyroUs) / 1e6f; lastGyroUs = now;
+  if (imuOK) { float g = gyroZdps(); if (!isnan(g)) { g -= gyroBias; if (fabsf(g) < DEADBAND) g = 0; heading += g * dt; } }
+
+  static uint32_t lastPrint = 0, lastDiag = 0;
+  if (millis() - lastPrint >= 500) {
+    lastPrint = millis();
+    int l = readMM(tofL, okL), f = readMM(tofF, okF), r = readMM(tofR, okR);
+    bool stop = (l >= 0 && l < STOP_MM) || (f >= 0 && f < STOP_MM) || (r >= 0 && r < STOP_MM);
+    char sl[10], sf[10], sr[10];
+    auto fmt = [](char *b, int v) { if (v < 0) strcpy(b, " ---"); else snprintf(b, 10, "%4d", v); };
+    fmt(sl, l); fmt(sf, f); fmt(sr, r);
+    noInterrupts(); long eL = ticksL, eR = ticksR; interrupts();
+    float gzNow = imuOK ? gyroZdps() - gyroBias : NAN;
+    int az = -1;                                   // accel Z raw (about 16384 = 1 g when flat, +-2 g range)
+    if (imuOK) { Wire.beginTransmission(imuAddr); Wire.write(0x3F);
+      if (Wire.endTransmission(false) == 0 && Wire.requestFrom((int)imuAddr, 2) == 2) az = (int16_t)((Wire.read() << 8) | Wire.read()); }
+    Serial.printf("ToF L%s F%s R%s | head %6.1f | gz %6.1f dps | accZ %6d | enc L%ld R%ld %s\n",
+                  sl, sf, sr, heading, gzNow, az, eL, eR, stop ? "<<STOP" : "");
+  }
+  static bool autoDone = false;
+  if (MOTOR_TEST_ENABLED && !autoDone && millis() > 25000) { autoDone = true; motorTest(); }   // ~10 s after setup finished
+  static uint32_t handSince = 0;                 // hand < 6 cm in front of FRONT for 2 s -> motor test
+  if (MOTOR_TEST_ENABLED && okF) {
+    int f = tofF.readRangeContinuousMillimeters();
+    if (!tofF.timeoutOccurred() && f > 0 && f < 150) { if (!handSince) handSince = millis(); }
+    else handSince = 0;
+    if (handSince && millis() - handSince > 1500) { handSince = 0; motorTest(); }
+  }
+  static uint32_t lastHunt = 0;                  // keep looking for the MPU while you fix its wires
+  if (!imuOK && millis() - lastHunt > 1000) {
+    lastHunt = millis();
+    uint8_t a = present(0x68) ? 0x68 : (present(0x69) ? 0x69 : 0);
+    if (a) {
+      imuAddr = a; imuWho = readReg8(a, 0x75); imuOK = true;
+      writeReg8(a, 0x6B, 0x00); delay(50); writeReg8(a, 0x1B, 0x08);
+      Serial.printf("\n*** IMU FOUND at 0x%02X (WHO_AM_I=0x%02X) on SDA=9 SCL=8! Keep robot still 3 s... ***\n", a, imuWho);
+      float sum = 0; int n = 0;
+      for (uint32_t t0 = millis(); millis() - t0 < 5000; delay(5)) { float g = gyroZdps(); if (!isnan(g)) { sum += g; n++; } }
+      gyroBias = n ? sum / n : 0; heading = 0; lastGyroUs = micros();
+      Serial.printf("*** gyro bias %.2f dps. Now rotate the robot by hand: head should change ***\n\n", gyroBias);
+    } else {
+      Wire.end(); Wire.begin(SCL_PIN, SDA_PIN, 100000); delay(2);
+      bool sw = present(0x68) || present(0x69);
+      Wire.end(); Wire.begin(SDA_PIN, SCL_PIN, 400000); delay(2);
+      Serial.printf("   [MPU hunt] SDA9/SCL8: none | swapped SDA8/SCL9: %s\n", sw ? "FOUND -> swap the MPU's SDA and SCL wires!" : "none");
+    }
+  }
+  if (millis() - lastDiag > 5000) {
+    lastDiag = millis();
+    Serial.printf("== DIAG: MPU search SDA=%d SCL=%d | ToF found R=%s F=%s L=%s | init R=%s F=%s L=%s | IMU=%s(0x%02X) | 0x30:%s 0x31:%s 0x32:%s 0x68:%s\n",
+      foundSda, foundScl, fndR ? "y" : "N", fndF ? "y" : "N", fndL ? "y" : "N",
+      okR ? "OK" : "FAIL", okF ? "OK" : "FAIL", okL ? "OK" : "FAIL",
+      imuOK ? "OK" : (swapFound ? "SWAPPED-WIRES" : (foundSda >= 0 ? "OTHER-PINS" : "NONE")), imuWho,
+      present(0x30) ? "Y" : "n", present(0x31) ? "Y" : "n", present(0x32) ? "Y" : "n", present(imuAddr) ? "Y" : "n");
+  }
+  delay(5);
+}

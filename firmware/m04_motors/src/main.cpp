@@ -12,9 +12,15 @@ const int PWMA = 4, AIN1 = 5, AIN2 = 6;
 const int PWMB = 7, BIN1 = 15, BIN2 = 16;
 const int STBY = 17;
 
-// Max PWM (0-255). 5 V supply: 200 is fine.
-// On the 3S battery (11-12.6 V) this MUST be <= 115 (~45%) to protect the TT motors.
-const int MAX_PWM = 200;
+// Max PWM (0-255). Motor average voltage = supply x MAX_PWM / 255. TT motors want <= ~6 V.
+//   5 V supply  -> 200..255 ok
+//   9 V adapter -> 150 (about 5.3 V)
+//   3S battery (11-12.6 V) -> 115 (about 5.5 V)
+const int MAX_PWM = 180;   // 2S NP-F750 battery (7.4-8.4 V) on VM -> max ~6 V for TT motors
+
+// DIAG_HOLD = true: both motors forward at FULL power, nonstop, so pins can be measured
+// with a multimeter. Set to false for the normal step-by-step test.
+const bool DIAG_HOLD = false;
 
 // speed: -255..255  (positive = forward)
 void setMotor(int pwmPin, int in1, int in2, int speed) {
@@ -47,6 +53,20 @@ void setup() {
 }
 
 void loop() {
+  if (DIAG_HOLD) {
+    static bool started = false;
+    if (!started) {
+      // both motors forward at MAX_PWM (capped, safe for the 9 V adapter)
+      digitalWrite(STBY, HIGH);
+      left(MAX_PWM); right(MAX_PWM);
+      started = true;
+    }
+    Serial.printf("DIAG HOLD (PWM %d/255): STBY=%d | A: AIN1=%d AIN2=%d | B: BIN1=%d BIN2=%d\n",
+                  MAX_PWM, digitalRead(STBY), digitalRead(AIN1), digitalRead(AIN2),
+                  digitalRead(BIN1), digitalRead(BIN2));
+    delay(2000);
+    return;
+  }
   step("1. LEFT forward",            150,    0, 2000);
   step("2. LEFT backward",          -150,    0, 2000);
   step("3. RIGHT forward",             0,  150, 2000);

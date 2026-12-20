@@ -8,3 +8,10 @@ venv/
 # M19 datasets (~73 MB): rebuilt by sim/make_dataset.py + sim/train_mlp.py --dagger 4
 ai/dataset/
 .venv-tf/
+# brain bridge: live files change every second (trial CSVs in brain/runs/ are kept)
+brain/live_state.json
+brain/robot_log.txt
+brain/commands.txt
+brain/commands_done.txt
+brain/robot_address.txt
+release_v1_log.txt

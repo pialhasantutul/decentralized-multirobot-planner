@@ -1,0 +1,253 @@
+// M09: OBSTACLE-AVOIDANCE DEMO (single robot, rule-based baseline)
+// Drives forward along a heading (gyro), stops before obstacles (front ToF),
+// turns 90 deg toward the freer side (side ToFs) and continues. Mission ends after
+// MISSION_DIST metres or MISSION_TIME. Hand in front of FRONT sensor for 2 s = run again.
+//
+// Power now: ESP32 on laptop USB, 5 V adapter on TB6612 VM (battery + LM2596 later).
+// Previous firmware kept in ../m08b_syscheck.cpp.txt and ../m08_tof_only.cpp.txt
+#include <Arduino.h>
+#include <Wire.h>
+#include <VL53L0X.h>
+
+// ---------- pins ----------
+const int PWMA = 4, AIN1 = 5, AIN2 = 6, PWMB = 7, BIN1 = 15, BIN2 = 16, STBY = 17;
+const int ENC_L = 10, ENC_R = 11;
+const int SDA_PIN = 9, SCL_PIN = 8;
+const int XSHUT_LEFT = 12, XSHUT_FRONT = 13;
+
+// ---------- tuning ----------
+const float DT = 0.02f;                 // 50 Hz control loop
+const int   MAX_PWM = 255;               // VM = 5.0 V from LM2596 (TT motors are rated 3-6 V, so full PWM is safe)
+const float CRUISE_V = 0.15f;           // m/s
+const float TURN_V = 0.15f;             // m/s per wheel when turning in place
+const int   OBST_MM = 250;              // obstacle ahead -> stop and turn
+const int   EMERG_MM = 100;             // FR7 safety: always stop below 10 cm
+const int   SIDE_MM = 120;              // too close to a side wall -> steer away
+const float K_HEAD = 0.4f;              // heading hold gain (m/s per rad)
+const float MISSION_DIST = 2.0f;        // m
+const uint32_t MISSION_TIME = 45000;    // ms
+const float WHEEL_D = 0.065f;
+const float M_PER_TICK = 3.14159265f * WHEEL_D / 20;
+const uint32_t DEBOUNCE_US = 4000;
+
+// ---------- ToF ----------
+VL53L0X tofL, tofF, tofR;
+bool okL = false, okF = false, okR = false;
+int dL = -1, dF = -1, dR = -1;          // latest distances (mm), -1 = nothing in range
+bool tofMove(uint8_t a) {
+  Wire.beginTransmission(0x29); if (Wire.endTransmission() != 0) return false;
+  Wire.beginTransmission(0x29); Wire.write(0x8A); Wire.write(a); Wire.endTransmission(); delay(5);
+  Wire.beginTransmission(a); return Wire.endTransmission() == 0;
+}
+bool tofStart(VL53L0X &t, uint8_t a, bool found, const char *n) {
+  bool ok = false;
+  if (found) { t.setAddress(a); t.setTimeout(60); ok = t.init(); if (ok) { t.setMeasurementTimingBudget(33000); t.startContinuous(); } }
+  Serial.printf("  ToF %s: %s\n", n, ok ? "OK" : "FAIL");
+  return ok;
+}
+void tofInit() {
+  pinMode(XSHUT_LEFT, OUTPUT); pinMode(XSHUT_FRONT, OUTPUT);
+  digitalWrite(XSHUT_LEFT, LOW); digitalWrite(XSHUT_FRONT, LOW); delay(20);
+  bool r = tofMove(0x30); if (!r) { Wire.beginTransmission(0x30); r = Wire.endTransmission() == 0; }
+  digitalWrite(XSHUT_FRONT, HIGH); delay(20); bool f = tofMove(0x31);
+  digitalWrite(XSHUT_LEFT, HIGH); delay(20); bool l = tofMove(0x32);
+  okR = tofStart(tofR, 0x30, r, "RIGHT"); okF = tofStart(tofF, 0x31, f, "FRONT"); okL = tofStart(tofL, 0x32, l, "LEFT ");
+}
+void tofPoll(VL53L0X &t, bool ok, int &out) {          // non-blocking: read only when a new sample is ready
+  if (!ok) return;
+  if ((t.readReg(VL53L0X::RESULT_INTERRUPT_STATUS) & 0x07) == 0) return;
+  int d = t.readRangeContinuousMillimeters();
+  out = (t.timeoutOccurred() || d >= 1500) ? -1 : d;
+}
+int far(int d) { return d < 0 ? 2000 : d; }            // "---" means free space
+
+// ---------- IMU ----------
+uint8_t imuAddr = 0x68; bool imuOK = false;
+float gyroBias = 0, heading = 0;                        // heading in rad, CCW (left) positive
+float gyroZdps() {
+  Wire.beginTransmission(imuAddr); Wire.write(0x47);
+  if (Wire.endTransmission(false) != 0 || Wire.requestFrom((int)imuAddr, 2) != 2) return 0;
+  int16_t raw = (Wire.read() << 8) | Wire.read();
+  return raw / 65.5f;
+}
+void imuInit() {
+  Wire.beginTransmission(0x68); imuOK = Wire.endTransmission() == 0;
+  if (!imuOK) { imuAddr = 0x69; Wire.beginTransmission(0x69); imuOK = Wire.endTransmission() == 0; }
+  if (imuOK) {
+    Wire.beginTransmission(imuAddr); Wire.write(0x6B); Wire.write(0x00); Wire.endTransmission(); delay(50);
+    Wire.beginTransmission(imuAddr); Wire.write(0x1A); Wire.write(0x03); Wire.endTransmission();
+    Wire.beginTransmission(imuAddr); Wire.write(0x1B); Wire.write(0x08); Wire.endTransmission();
+  }
+  Serial.printf("  IMU: %s\n", imuOK ? "OK" : "NOT FOUND (robot will drive without heading hold)");
+}
+void calibrateGyro() {
+  if (!imuOK) return;
+  float s = 0; int n = 0;
+  for (uint32_t t0 = millis(); millis() - t0 < 3000; delay(5)) { s += gyroZdps(); n++; }
+  gyroBias = s / n; heading = 0;
+  Serial.printf("  gyro bias %.2f dps\n", gyroBias);
+}
+void updateHeading() {
+  if (!imuOK) return;
+  float r = gyroZdps() - gyroBias; if (fabsf(r) < 0.3f) r = 0;
+  heading += r * DT * 0.0174533f;
+}
+
+// ---------- wheels (feed-forward + PI from M06/M07) ----------
+struct Wheel {
+  int pwmPin, in1, in2, encPin;
+  volatile uint32_t ticks = 0, lastTickUs = 0, periodUs = 0;
+  uint32_t ticksPrev = 0;
+  int dir = 1; float speed = 0, integ = 0, slope; uint32_t kickUntil = 0;
+  const int *tP; const float *tV; int tN;
+  Wheel(int p, int a, int b, int e, const int *P, const float *V, int N, float s)
+    : pwmPin(p), in1(a), in2(b), encPin(e), slope(s), tP(P), tV(V), tN(N) {}
+};
+const int PL[] = {120, 130, 160, 190, 220, 255};  const float VL[] = {0, 0.024f, 0.186f, 0.227f, 0.265f, 0.310f};
+const int PR[] = {110, 130, 160, 190, 220, 255};  const float VR[] = {0, 0.123f, 0.184f, 0.218f, 0.257f, 0.296f};
+Wheel HL(PWMA, AIN1, AIN2, ENC_L, PL, VL, 6, 0.00229f), HR(PWMB, BIN1, BIN2, ENC_R, PR, VR, 6, 0.00138f);
+static inline void IRAM_ATTR onTick(Wheel &w) {
+  uint32_t now = micros();
+  if (digitalRead(w.encPin) == HIGH && now - w.lastTickUs > DEBOUNCE_US) { w.periodUs = now - w.lastTickUs; w.lastTickUs = now; w.ticks++; }
+}
+void IRAM_ATTR isrL() { onTick(HL); }
+void IRAM_ATTR isrR() { onTick(HR); }
+float measureSpeed(Wheel &w) {
+  noInterrupts(); uint32_t last = w.lastTickUs, per = w.periodUs; interrupts();
+  uint32_t since = micros() - last; float v = 0;
+  if (per > 0 && since < 300000) { uint32_t t = per > since ? per : since; v = M_PER_TICK / (t * 1e-6f); }
+  w.speed = 0.8f * w.speed + 0.2f * v * w.dir;
+  return w.speed;
+}
+void drive(Wheel &w, int pwm) {
+  pwm = constrain(pwm, -MAX_PWM, MAX_PWM);
+  if (pwm > 0)      { digitalWrite(w.in1, HIGH); digitalWrite(w.in2, LOW);  w.dir = 1;  }
+  else if (pwm < 0) { digitalWrite(w.in1, LOW);  digitalWrite(w.in2, HIGH); w.dir = -1; }
+  else              { digitalWrite(w.in1, LOW);  digitalWrite(w.in2, LOW); }
+  analogWrite(w.pwmPin, abs(pwm));
+}
+float ffPwm(Wheel &w, float v) {
+  for (int i = 1; i < w.tN; i++)
+    if (v <= w.tV[i]) { float f = (v - w.tV[i-1]) / (w.tV[i] - w.tV[i-1] + 1e-6f); return w.tP[i-1] + f * (w.tP[i] - w.tP[i-1]); }
+  return MAX_PWM;
+}
+void control(Wheel &w, float target) {
+  float v = measureSpeed(w);
+  if (fabsf(target) < 0.005f) { w.integ = 0; w.kickUntil = 0; drive(w, 0); return; }
+  float sgn = target > 0 ? 1 : -1;
+  float kp = 0.5f / w.slope, ki = 2.5f / w.slope, err = target - v;
+  w.integ = constrain(w.integ + err * DT, -80.0f / ki, 80.0f / ki);
+  if (fabsf(v) < 0.02f && (w.kickUntil == 0 || millis() > w.kickUntil + 400)) w.kickUntil = millis() + 150;   // re-kick if still stuck
+  if (fabsf(v) >= 0.02f) w.kickUntil = 0;
+  float kick = (w.kickUntil && millis() < w.kickUntil) ? sgn * 60 : 0;
+  drive(w, (int)(sgn * ffPwm(w, fabsf(target)) + kp * err + ki * w.integ + kick));
+}
+
+// "robot frame": FRONT = the end with the ToF sensors. FWD = -1 if the motors' forward is the other way.
+int FWD = -1;                                           // measured 14 Dec: motor-forward drives AWAY from the sensors
+Wheel *WL = &HL, *WR = &HR;                             // run 2 showed swapping L/R made heading-hold run away -> no swap
+void setRobot(float vLeft, float vRight) { control(*WL, FWD * vLeft); control(*WR, FWD * vRight); }
+void stopAll() { drive(HL, 0); drive(HR, 0); HL.integ = HR.integ = 0; }
+float distDone = 0;
+void updateOdo(bool count) {
+  noInterrupts(); uint32_t tl = HL.ticks, tr = HR.ticks; interrupts();
+  if (count) distDone += 0.5f * ((tl - HL.ticksPrev) + (tr - HR.ticksPrev)) * M_PER_TICK;
+  HL.ticksPrev = tl; HR.ticksPrev = tr;
+}
+void waitTick(uint32_t &t) { while (millis() - t < (uint32_t)(DT * 1000)) {} t = millis(); }
+void pollAll() { tofPoll(tofL, okL, dL); tofPoll(tofF, okF, dF); tofPoll(tofR, okR, dR); }
+
+// ---------- direction check: does "motor forward" move toward the sensors? ----------
+int avgFront() { long s = 0; int n = 0; for (int i = 0; i < 12; i++) { delay(35); pollAll(); if (dF > 0) { s += dF; n++; } } return n >= 6 ? s / n : -1; }
+void detectDirection() {
+  Serial.println("[dir] checking which way is forward (robot moves ~8 cm)...");
+  int before = avgFront();
+  uint32_t t = millis();
+  for (int i = 0; i < 35; i++) { updateHeading(); control(HL, 0.15f); control(HR, 0.15f); waitTick(t); }
+  stopAll(); delay(400);
+  int after = avgFront();
+  Serial.printf("[dir] front before %d mm, after %d mm\n", before, after);
+  if (before > 0 && after > 0 && after - before > 30) {          // got further away -> sensors are at the back
+    FWD = -1; WL = &HR; WR = &HL;
+    Serial.println("[dir] motors' forward points AWAY from the sensors -> flipped (FWD = -1)");
+  } else if (before > 0 && after > 0 && before - after > 30) {
+    Serial.println("[dir] motors' forward points TOWARD the sensors -> OK (FWD = +1)");
+  } else Serial.println("[dir] could not tell (need a wall 30-100 cm in front of the sensors) -> keeping FWD = +1");
+  delay(500);
+}
+
+// ---------- mission ----------
+enum State { CRUISE, TURNING, DONE };
+void runMission() {
+  Serial.println("\n===== MISSION START =====");
+  calibrateGyro();                                       // direction is fixed (FWD = -1), no detection run
+  distDone = 0; noInterrupts(); HL.ticksPrev = HL.ticks; HR.ticksPrev = HR.ticks; interrupts();
+  float ref = 0, turnTarget = 0; int turns = 0, stops = 0;
+  State st = CRUISE; uint32_t t = millis(), t0 = millis(), tp = 0, pauseUntil = 0;
+  while (st != DONE) {
+    updateHeading(); pollAll(); updateOdo(st == CRUISE);
+    float err = heading - ref;
+    if (st == CRUISE) {
+      if (dF > 0 && dF < OBST_MM) {                                    // includes the FR7 10 cm hard stop
+        stopAll(); stops++;
+        bool goLeft = far(dL) >= far(dR);
+        turnTarget = ref + (goLeft ? 1.5708f : -1.5708f);
+        Serial.printf(">> obstacle %d mm ahead -> turn %s (L=%d R=%d)\n", dF, goLeft ? "LEFT" : "RIGHT", dL, dR);
+        st = TURNING; pauseUntil = millis() + 300;
+      } else {
+        float side = 0;                                                  // keep away from side walls
+        if (dL > 0 && dL < SIDE_MM) side -= 0.05f;
+        if (dR > 0 && dR < SIDE_MM) side += 0.05f;
+        float corr = K_HEAD * err - side;
+        setRobot(CRUISE_V + corr, CRUISE_V - corr);
+      }
+    } else if (st == TURNING) {
+      if (millis() < pauseUntil) stopAll();
+      else {
+        float e = turnTarget - heading;
+        if (fabsf(e) < 0.08f) { stopAll(); ref = turnTarget; turns++; st = CRUISE; delay(200); }
+        else { float v = e > 0 ? TURN_V : -TURN_V; setRobot(-v, v); }      // positive = turn left
+      }
+    }
+    if (distDone >= MISSION_DIST || millis() - t0 > MISSION_TIME) st = DONE;
+    if (millis() - tp >= 250) {
+      tp = millis();
+      Serial.printf("t=%5.1f %s | L%5d F%5d R%5d mm | head %+6.1f deg | dist %.2f m\n", (millis() - t0) / 1000.0f,
+                    st == CRUISE ? "CRUISE " : (st == TURNING ? "TURNING" : "DONE   "), dL, dF, dR, heading * 57.2958f, distDone);
+    }
+    waitTick(t);
+  }
+  stopAll();
+  Serial.printf("\n===== MISSION DONE: %.2f m in %.1f s, %d obstacles, %d turns, FWD=%d =====\n",
+                distDone, (millis() - t0) / 1000.0f, stops, turns, FWD);
+  Serial.println("Hand in front of the FRONT sensor for 2 s = run again (put robot back first).\n");
+}
+
+void setup() {
+  Serial.begin(115200);
+  int outs[] = {PWMA, AIN1, AIN2, PWMB, BIN1, BIN2, STBY};
+  for (int p : outs) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
+  pinMode(ENC_L, INPUT_PULLUP); pinMode(ENC_R, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC_L), isrL, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_R), isrR, CHANGE);
+  delay(5000);
+  Wire.begin(SDA_PIN, SCL_PIN, 400000);
+  Serial.println("\n===== M09 OBSTACLE-AVOIDANCE DEMO =====");
+  tofInit(); imuInit();
+  digitalWrite(STBY, HIGH);
+  Serial.println("Put the robot on the FLOOR, sensors facing a wall/box 50-100 cm away. Mission starts in 15 s...");
+  for (int i = 15; i > 0; i--) { Serial.printf("  %d\n", i); delay(1000); }
+  runMission();
+}
+
+void loop() {
+  static uint32_t handSince = 0, t = millis();
+  pollAll();
+  if (dF > 0 && dF < 150) { if (!handSince) handSince = millis(); } else handSince = 0;
+  if (handSince && millis() - handSince > 2000) {
+    handSince = 0;
+    Serial.println("Restart in 5 s - take your hand away, robot on the floor...");
+    delay(5000); runMission();
+  }
+  waitTick(t);
+}
